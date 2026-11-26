@@ -98,12 +98,20 @@ pub fn install(image: &Image<'static>, home: &Path) {
 }
 
 /// System24 unrounding: every GPUI quad's corners come from
-/// `pick_corner_radius`, so replacing the shader function body with
-/// `return 0.0;` squares the client. The shader is compiled after this
-/// constructor.
+/// `pick_corner_radius`, and clipped layers (avatar masks, rounded clips) from
+/// `discord_rounded_rect_sdf`. Both shader bodies are replaced before GPUI
+/// compiles the source.
 fn unround(image: &Image<'static>) {
+   const FLAT_CORNER: &[u8] = b"\n    return 0.0;\n";
+   const FLAT_RECT: &[u8] = b"\n    let half_size = rect.zw / 2.0;\n    let center_to_point = p - (rect.xy + half_size);\n    let q = abs(center_to_point) - half_size;\n    return max(q.x, q.y);\n";
+   let mut patched = replace_body(image, b"fn pick_corner_radius", FLAT_CORNER);
+   patched += replace_body(image, b"fn discord_rounded_rect_sdf", FLAT_RECT);
+   log::info!("palette: squared {patched} corner shader(s)");
+}
+
+fn replace_body(image: &Image<'static>, signature: &[u8], replacement: &[u8]) -> usize {
    let mut patched = 0;
-   for start in image.find_bytes(b"fn pick_corner_radius") {
+   for start in image.find_bytes(signature) {
       let Some(signature) = image.read(start, 160) else {
          continue;
       };
@@ -116,20 +124,19 @@ fn unround(image: &Image<'static>) {
       let Some(close) = matching(body, 0) else {
          continue;
       };
-      let mut replacement = vec![b' '; close.saturating_sub(1)];
-      let code = b"\n    return 0.0;\n";
-      if replacement.len() < code.len() {
+      let mut padded = vec![b' '; close.saturating_sub(1)];
+      if padded.len() < replacement.len() {
          continue;
       }
-      replacement[..code.len()].copy_from_slice(code);
+      padded[..replacement.len()].copy_from_slice(replacement);
       // SAFETY: the loader constructor runs before GPUI compiles this shader,
       // and the range is inside a mapped segment.
-      match unsafe { image.write_code(start + open + 1, &replacement) } {
+      match unsafe { image.write_code(start + open + 1, &padded) } {
          Ok(()) => patched += 1,
          Err(err) => log::warn!("palette: unround shader: {err}"),
       }
    }
-   log::info!("palette: squared {patched} corner shader(s)");
+   patched
 }
 
 fn patch_theme(
