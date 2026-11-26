@@ -102,7 +102,7 @@ fn desktop() {
       return;
    }
    let started = std::time::Instant::now();
-   if let Err(err) = phoenix_runtime_desktop::prepare() {
+   if let Err(err) = phoenix_runtime_desktop::prepare(home()) {
       log::error!("phoenix could not hook Discord: {err}");
    }
    log::info!("hooked Discord in {:?}", started.elapsed());

@@ -22,6 +22,7 @@ mod members;
 mod message;
 mod modal;
 mod os;
+mod palette;
 #[cfg(windows)]
 mod restart;
 mod settings;
@@ -111,9 +112,10 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
-pub fn prepare() -> Result<(), Error> {
+pub fn prepare(home: PathBuf) -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
+   palette::install(&image, &home);
    open_access_gate(&image);
    #[cfg(windows)]
    restart::install(&image);
