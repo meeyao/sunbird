@@ -39,6 +39,10 @@ const READS: [usize; 3] = [512 * 1024, 256 * 1024, 232 * 1024];
 struct Palette {
    #[serde(default)]
    themes: Vec<String>,
+   /// System24-style unrounding: patch GPUI's corner-radius shader so every
+   /// quad is square. Off by default.
+   #[serde(default)]
+   square: bool,
    colors: BTreeMap<String, String>,
 }
 
@@ -58,6 +62,9 @@ pub fn install(image: &Image<'static>, home: &Path) {
    };
    if palette.colors.is_empty() {
       return;
+   }
+   if palette.square {
+      unround(image);
    }
    let themes = if palette.themes.is_empty() {
       vec!["darker".to_owned()]
@@ -88,6 +95,41 @@ pub fn install(image: &Image<'static>, home: &Path) {
          None => log::warn!("palette: theme {theme} not found"),
       }
    }
+}
+
+/// System24 unrounding: every GPUI quad's corners come from
+/// `pick_corner_radius`, so replacing the shader function body with
+/// `return 0.0;` squares the client. The shader is compiled after this
+/// constructor.
+fn unround(image: &Image<'static>) {
+   let mut patched = 0;
+   for start in image.find_bytes(b"fn pick_corner_radius") {
+      let Some(signature) = image.read(start, 160) else {
+         continue;
+      };
+      let Some(open) = signature.iter().position(|&byte| byte == b'{') else {
+         continue;
+      };
+      let Some(body) = image.read(start + open, 4096) else {
+         continue;
+      };
+      let Some(close) = matching(body, 0) else {
+         continue;
+      };
+      let mut replacement = vec![b' '; close.saturating_sub(1)];
+      let code = b"\n    return 0.0;\n";
+      if replacement.len() < code.len() {
+         continue;
+      }
+      replacement[..code.len()].copy_from_slice(code);
+      // SAFETY: the loader constructor runs before GPUI compiles this shader,
+      // and the range is inside a mapped segment.
+      match unsafe { image.write_code(start + open + 1, &replacement) } {
+         Ok(()) => patched += 1,
+         Err(err) => log::warn!("palette: unround shader: {err}"),
+      }
+   }
+   log::info!("palette: squared {patched} corner shader(s)");
 }
 
 fn patch_theme(
