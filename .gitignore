@@ -39,6 +39,8 @@
 !docs/
 !docs/phoenix-*.json
 !docs/phoenix-*.md
+!docs/desktop-theming.md
+!docs/sunbird-system24.json
 
 !frida/
 !frida/*.js

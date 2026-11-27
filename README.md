@@ -68,6 +68,7 @@ The bundled plugins live in `plugins/*/src/index.ts`. CI bundles them with esbui
 | `scripts/` | Desktop installers and dev build helpers. |
 | `web/` | Static assets CI deploys to `assets.sunbird.tools`. |
 | `frida/` | Frida gadget bootstrap. |
+| `docs/desktop-theming.md` | How the fork applies Noctalia/matugen palettes, square corners, embedded fonts and BlobMask to native Phoenix. |
 
 ## Building
 
