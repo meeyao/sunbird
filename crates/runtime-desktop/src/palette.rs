@@ -106,7 +106,24 @@ fn unround(image: &Image<'static>) {
    const FLAT_RECT: &[u8] = b"\n    let half_size = rect.zw / 2.0;\n    let center_to_point = p - (rect.xy + half_size);\n    let q = abs(center_to_point) - half_size;\n    return max(q.x, q.y);\n";
    let mut patched = replace_body(image, b"fn pick_corner_radius", FLAT_CORNER);
    patched += replace_body(image, b"fn discord_rounded_rect_sdf", FLAT_RECT);
+   patched += replace_body(
+      image,
+      b"fn quarter_ellipse_sdf",
+      b"\n    return max(point.x, point.y);\n",
+   );
    log::info!("palette: squared {patched} corner shader(s)");
+
+   let mut strings = 0;
+   for addr in image.find_bytes(b"border-radius:50%") {
+      // SAFETY: constructor before the style engine parses this string; same
+      // length keeps every surrounding offset intact.
+      if let Err(err) = unsafe { image.write_code(addr, b"border-radius:0%") } {
+         log::warn!("palette: {err}");
+      } else {
+         strings += 1;
+      }
+   }
+   log::info!("palette: squared {strings} style string(s)");
 }
 
 fn replace_body(image: &Image<'static>, signature: &[u8], replacement: &[u8]) -> usize {
