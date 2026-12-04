@@ -27,12 +27,17 @@ use phoenix_runtime::{
          Settlement,
          in_background,
       },
+      checked_icon,
+      granted,
+      restart_budget,
    },
+   permissions::url_host,
    store::{
       self,
       Cell,
    },
 };
+use phoenix_ui_desktop::Shortcut;
 use rquickjs::{
    Array,
    CatchResultExt,
@@ -52,19 +57,28 @@ use crate::{
       self,
       RenderedAccessory,
    },
+   call_idle::Timer,
    composer,
    context_menu::{
       self,
       ActionMeta,
    },
-   counts::{
-      self,
-      Count,
-   },
+   counts::Count,
    double_click,
    emoji,
+   forward,
+   holds::{
+      self,
+      Hold,
+   },
    icons,
-   js::Desktop,
+   js::{
+      Desktop,
+      commands::{
+         self,
+         Outcome,
+      },
+   },
    members::Place,
    modal::{
       self,
@@ -73,6 +87,20 @@ use crate::{
       PageModalSpec,
       Prompt,
    },
+   notices::{
+      self,
+      Notice,
+   },
+   server_list,
+   server_tooltip,
+   shortcuts,
+   sidebar,
+   spotify::{
+      self,
+      Tweak,
+   },
+   sticker,
+   toolbar,
 };
 
 #[derive(Clone)]
@@ -91,6 +119,8 @@ pub struct DesktopMember<'js> {
    pub plugin:   String,
    pub priority: i32,
    pub render:   Function<'js>,
+   /// A channel decoration drawn at the end of the row.
+   pub end:      bool,
 }
 
 #[derive(Clone)]
@@ -103,6 +133,8 @@ pub struct DesktopAction<'js> {
    pub priority: i32,
    pub visible:  Option<Function<'js>>,
    pub on_press: Function<'js>,
+   /// The action whose submenu this one sits in.
+   pub parent:   Option<u64>,
 }
 
 impl DesktopAction<'_> {
@@ -114,6 +146,8 @@ impl DesktopAction<'_> {
          danger:      self.danger,
          priority:    self.priority,
          has_visible: self.visible.is_some(),
+         parent:      self.parent,
+         owner:       context_menu::Owner::Js,
       }
    }
 }
@@ -140,6 +174,7 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          color: None,
          tint: None,
          icons: Vec::new(),
+         end: false,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -168,14 +203,17 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          color,
          tint,
          icons,
+         end: false,
       });
    }
    None
 }
 
-/// `icons: [{ svg, color }]`, registered for drawing. Empty where icons cannot
-/// be drawn, which leaves the text.
-fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>)> {
+/// `icons: [{ svg | frames, frameMs, color }]`, registered for drawing. Empty
+/// where icons cannot be drawn, which leaves the text.
+fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+   /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
+   const MAX_FRAMES: usize = 60;
    let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("icons") else {
       return Vec::new();
    };
@@ -184,18 +222,45 @@ fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>)> {
       .filter_map(Result::ok)
       .take(8)
       .filter_map(|icon| {
-         let svg = icon.get::<_, String>("svg").ok()?;
+         let frames = match icon.get::<_, Option<Vec<String>>>("frames").ok().flatten() {
+            Some(frames) => frames,
+            None => vec![icon.get::<_, String>("svg").ok()?],
+         };
+         let frames = frames
+            .iter()
+            .take(MAX_FRAMES)
+            .map(|svg| icons::register(svg))
+            .collect::<Option<std::sync::Arc<[_]>>>()
+            .filter(|frames| !frames.is_empty())?;
          let color = icon
             .get::<_, Option<f64>>("color")
             .ok()
             .flatten()
             .map(to_argb);
-         Some((icons::register(&svg)?, color))
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 16..=10000 ms first"
+         )]
+         let frame_ms = icon
+            .get::<_, Option<f64>>("frameMs")
+            .ok()
+            .flatten()
+            .map_or(100, |ms| ms.clamp(16.0, 10_000.0) as u32);
+         Some(crate::gpui::Icon {
+            frames,
+            frame_ms,
+            color,
+         })
       })
       .collect()
 }
 
-fn evaluate_accessories_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAccessory> {
+fn evaluate_accessories_in_ctx<'js>(
+   ctx: &Ctx<'js>,
+   message_id: u64,
+   revision: u64,
+) -> Vec<RenderedAccessory> {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
    };
@@ -227,14 +292,16 @@ fn evaluate_accessories_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<Rend
                let prio = acc.priority;
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
-                     if let Some(item) = parse_rendered(&resolved, prio) {
-                        let mut all = evaluate_sync_only(&ctx, mid, Some((prio, item)));
-                        all.sort_by_key(|a| a.priority);
-                        accessories::set_rendered(mid, all);
+                     if accessories::is_current(mid, revision)
+                        && let Some(item) = parse_rendered(&resolved, prio)
+                     {
+                        accessories::add_resolved(mid, item, revision, || {
+                           evaluate_sync_only(&ctx, mid)
+                        });
                      }
                   })
                {
-                  let _ = then.call::<_, Value<'_>>((on_resolve,));
+                  let _ = then.call::<_, Value<'_>>((This(promise.clone()), on_resolve));
                }
             }
          },
@@ -251,15 +318,8 @@ fn evaluate_accessories_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<Rend
    out
 }
 
-fn evaluate_sync_only<'js>(
-   ctx: &Ctx<'js>,
-   message_id: u64,
-   extra: Option<(i32, RenderedAccessory)>,
-) -> Vec<RenderedAccessory> {
+fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAccessory> {
    let mut out = Vec::new();
-   if let Some((_, item)) = extra {
-      out.push(item);
-   }
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return out;
    };
@@ -287,8 +347,12 @@ fn evaluate_sync_only<'js>(
 }
 
 /// Evaluates every registered desktop `addMessageAccessory` for `message_id`.
-pub fn render_accessories(engine: &Engine, message_id: u64) -> Vec<RenderedAccessory> {
-   engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id))
+pub fn render_accessories(
+   engine: &Engine,
+   message_id: u64,
+   revision: u64,
+) -> Vec<RenderedAccessory> {
+   engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
 }
 
 /// The plugin API name registering `place`'s decorations.
@@ -296,6 +360,7 @@ const fn api_name(place: Place) -> &'static str {
    match place {
       Place::Members => "addMemberDecoration",
       Place::Headers => "addMessageHeaderDecoration",
+      Place::Channels => "addChannelDecoration",
    }
 }
 
@@ -310,19 +375,28 @@ fn evaluate_decorations_in_ctx<'js>(
    };
    let snapshot: Vec<DesktopMember<'js>> = registry.decorations(place).borrow().clone();
    drop(registry);
-   let Ok(arg) = Object::new(ctx.clone()) else {
-      return Vec::new();
-   };
-   let _ = arg.set("userId", user_id.to_string());
+   let key = if place == Place::Channels { "channelId" } else { "userId" };
 
    let mut out = Vec::new();
    for decoration in &snapshot {
+      // Each render gets its own object, so one changing it can't reach the next.
+      let Ok(arg) = Object::new(ctx.clone()) else {
+         return out;
+      };
+      let _ = arg.set(key, user_id.to_string());
       match decoration
          .render
-         .call::<_, Value<'_>>((arg.clone(),))
+         .call::<_, Value<'_>>((arg,))
          .catch(ctx)
       {
-         Ok(val) => out.extend(parse_rendered(&val, decoration.priority)),
+         Ok(val) => {
+            out.extend(parse_rendered(&val, decoration.priority).map(|rendered| {
+               RenderedAccessory {
+                  end: decoration.end,
+                  ..rendered
+               }
+            }));
+         },
          Err(err) => log::error!("[{}] {} render: {err}", decoration.plugin, api_name(place)),
       }
    }
@@ -332,6 +406,115 @@ fn evaluate_decorations_in_ctx<'js>(
 /// Evaluates every decoration registered for `place` with `user_id`.
 pub fn render_decorations(engine: &Engine, place: Place, user_id: u64) -> Vec<RenderedAccessory> {
    engine.with(|ctx| evaluate_decorations_in_ctx(&ctx, place, user_id))
+}
+
+/// Calls every `addServerTooltip` render with `guild_id`: each returns one
+/// piece or a list of them, which make one row, rows by priority.
+fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crate::gpui::Piece>> {
+   let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+      return Vec::new();
+   };
+   let snapshot = registry.server_tooltips.borrow().clone();
+   drop(registry);
+
+   let mut rows = Vec::new();
+   for tooltip in &snapshot {
+      // Each render gets its own, so one changing it never misleads the next.
+      let Ok(arg) = Object::new(ctx.clone()) else {
+         break;
+      };
+      let _ = arg.set("guildId", guild_id.to_string());
+      let val = match tooltip.render.call::<_, Value<'_>>((arg,)).catch(ctx) {
+         Ok(val) => val,
+         Err(err) => {
+            log::error!("[{}] addServerTooltip render: {err}", tooltip.plugin);
+            continue;
+         },
+      };
+      let pieces = val.as_array().map_or_else(
+         || {
+            parse_rendered(&val, tooltip.priority)
+               .map(|item| item.piece())
+               .into_iter()
+               .collect::<Vec<_>>()
+         },
+         |list| {
+            list
+               .iter::<Value<'_>>()
+               .filter_map(Result::ok)
+               .filter_map(|item| parse_rendered(&item, tooltip.priority))
+               .map(|item| item.piece())
+               .collect::<Vec<_>>()
+         },
+      );
+      if !pieces.is_empty() {
+         rows.push((tooltip.priority, pieces));
+      }
+   }
+   rows.sort_by_key(|&(priority, _)| priority);
+   rows.into_iter().map(|(_, pieces)| pieces).collect()
+}
+
+/// What every `addServerTooltip` adds to `guild_id`'s tooltip.
+pub fn render_server_tooltip(engine: &Engine, guild_id: u64) -> Vec<Vec<crate::gpui::Piece>> {
+   engine.with(|ctx| evaluate_server_tooltips_in_ctx(&ctx, guild_id))
+}
+
+/// `addServerTooltip`: rows at the bottom of a server's tooltip.
+fn add_server_tooltip<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+   let render = options.get::<_, Function<'js>>("render")?;
+   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+   let count = {
+      let registry = ctx
+         .userdata::<Desktop<'js>>()
+         .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+      let mut list = registry.server_tooltips.borrow_mut();
+      list.push(DesktopMember {
+         id,
+         plugin: plugin.to_owned(),
+         priority,
+         render,
+         end: false,
+      });
+      list.len()
+   };
+   server_tooltip::set_active_count(count);
+   server_tooltip::clear_cache();
+
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         let mut list = registry.server_tooltips.borrow_mut();
+         list.retain(|entry| entry.id != id);
+         server_tooltip::set_active_count(list.len());
+         server_tooltip::clear_cache();
+      }
+   })?;
+   remove.set(
+      "update",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, guild_id: Opt<Option<String>>| {
+         if let Some(guild) = guild_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
+            let generation = server_tooltip::generation();
+            let rows = evaluate_server_tooltips_in_ctx(&ctx, guild);
+            server_tooltip::set_rendered(guild, rows, generation);
+         } else {
+            server_tooltip::clear_cache();
+         }
+      })?,
+   )?;
+   remove.set(
+      "isLatest",
+      Function::new(ctx.clone(), |guild_id: String| {
+         guild_id.parse::<u64>().is_ok_and(server_tooltip::is_latest)
+      })?,
+   )?;
+   Ok(remove)
 }
 
 /// `addMemberDecoration` and `addMessageHeaderDecoration`, which differ only
@@ -346,6 +529,16 @@ fn add_decoration<'js>(
 
    let render = options.get::<_, Function<'js>>("render")?;
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let end = match options.get::<_, Option<String>>("side")?.as_deref() {
+      None | Some("start") => false,
+      Some("end") if place == Place::Channels => true,
+      Some(other) => {
+         return Err(Exception::throw_type(
+            ctx,
+            &format!("{}: side {other:?} is not \"start\" or \"end\"", api_name(place)),
+         ));
+      },
+   };
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let decorations = place.decorations();
    let count = {
@@ -358,6 +551,7 @@ fn add_decoration<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
+         end,
       });
       list.len()
    };
@@ -376,8 +570,8 @@ fn add_decoration<'js>(
    })?;
    remove.set(
       "update",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: Opt<String>| {
-         if let Some(uid) = user_id.0.and_then(|s| s.parse::<u64>().ok()) {
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: Opt<Option<String>>| {
+         if let Some(uid) = user_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
             let items = evaluate_decorations_in_ctx(&ctx, place, uid);
             decorations.set_rendered(uid, items);
          } else {
@@ -436,10 +630,12 @@ fn add_message_accessory<'js>(
    })?;
    remove.set(
       "update",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: Opt<String>| {
-         if let Some(mid) = message_id.0.and_then(|s| s.parse::<u64>().ok()) {
-            let items = evaluate_accessories_in_ctx(&ctx, mid);
-            accessories::set_rendered(mid, items);
+      Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: Opt<Option<String>>| {
+         if let Some(mid) = message_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(revision) = accessories::begin_render(mid) {
+               let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
+               accessories::set_rendered(mid, items, revision);
+            }
          } else {
             accessories::clear_cache();
             accessories::invalidate_discord_windows();
@@ -489,6 +685,29 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    (msg_json, me_id)
 }
 
+/// The channel and author of message `message_id`, and whether the current
+/// user wrote it, from the last menu's message or Phoenix's message cache.
+pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
+   #[derive(serde::Deserialize)]
+   struct Author {
+      id: String,
+   }
+   #[derive(serde::Deserialize)]
+   struct Message {
+      channel_id: String,
+      author:     Author,
+   }
+   let (cached, me) = cached_message_and_me(0, message_id);
+   let json = context_menu::menu_message(message_id)
+      .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))
+      .or(cached)?;
+   let message: Message = serde_json::from_str(&json).ok()?;
+   Some((
+      message.channel_id.parse().ok()?,
+      message.author.id.parse().ok()?,
+      me.as_deref() == Some(message.author.id.as_str()),
+   ))
+}
 fn build_message_context<'js>(
    ctx: &Ctx<'js>,
    message_id: u64,
@@ -505,7 +724,8 @@ fn build_message_context<'js>(
       arg.set("channelId", Value::new_null(ctx.clone()))?;
    }
    let (msg_json, me_id) = if include_message {
-      let memory = context_menu::menu_message(message_id);
+      let memory = context_menu::menu_message(message_id)
+         .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()));
       let (cached, me) = cached_message_and_me(channel_id, message_id);
       (memory.or(cached), me)
    } else {
@@ -592,7 +812,7 @@ fn register_action<'js>(ctx: &Ctx<'js>, action: DesktopAction<'js>) -> rquickjs:
 fn remove_action(ctx: &Ctx<'_>, id: u64) {
    if let Some(registry) = ctx.userdata::<Desktop<'_>>() {
       let mut list = registry.actions.borrow_mut();
-      list.retain(|entry| entry.id != id);
+      list.retain(|entry| entry.id != id && entry.parent != Some(id));
       context_menu::sync_actions(list.iter().map(DesktopAction::meta).collect());
    }
 }
@@ -603,12 +823,45 @@ fn add_message_action<'js>(
    options: &Object<'js>,
 ) -> rquickjs::Result<Function<'js>> {
    let label = options.get::<_, String>("label")?;
-   let icon = options.get::<_, Option<String>>("icon")?;
+   let icon = checked_icon(ctx, plugin, options.get::<_, Option<String>>("icon")?)?;
    let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let visible = options.get::<_, Option<Function<'js>>>("visible")?;
-   let on_press = options.get::<_, Function<'js>>("onPress")?;
+   let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
+   let on_press = match (
+      options.get::<_, Option<Function<'js>>>("onPress")?,
+      &children,
+   ) {
+      (Some(on_press), _) => on_press,
+      (None, Some(_)) => Function::new(ctx.clone(), || {})?,
+      (None, None) => {
+         return Err(Exception::throw_type(
+            ctx,
+            "addMessageAction needs onPress or children",
+         ));
+      },
+   };
    let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
+   // Read every child before registering anything, so a bad one leaves no
+   // half-built submenu behind.
+   let children = children
+      .into_iter()
+      .flatten()
+      .enumerate()
+      .map(|(order, child)| {
+         Ok(DesktopAction {
+            id:       NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
+            plugin:   plugin.to_owned(),
+            label:    child.get("label")?,
+            icon:     checked_icon(ctx, plugin, child.get("icon")?)?,
+            danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
+            priority: i32::try_from(order).unwrap_or(i32::MAX),
+            visible:  None,
+            on_press: child.get("onPress")?,
+            parent:   Some(id),
+         })
+      })
+      .collect::<rquickjs::Result<Vec<_>>>()?;
    register_action(ctx, DesktopAction {
       id,
       plugin: plugin.to_owned(),
@@ -618,7 +871,11 @@ fn add_message_action<'js>(
       priority,
       visible,
       on_press,
+      parent: None,
    })?;
+   for child in children {
+      register_action(ctx, child)?;
+   }
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| remove_action(&ctx, id))?;
    remove.set("update", Function::new(ctx.clone(), || {})?)?;
    Ok(remove)
@@ -686,6 +943,7 @@ fn open_page<'js>(
                      buttons.push(ModalButton {
                         label,
                         danger,
+                        primary: false,
                         on_press: Arc::new(move || invoke_page_button(btn_id, None)),
                      });
                   }
@@ -803,6 +1061,7 @@ fn add_profile_tab<'js>(
       priority,
       visible: None,
       on_press,
+      parent: None,
    })?;
 
    let closer = Rc::clone(&tab);
@@ -815,11 +1074,11 @@ fn add_profile_tab<'js>(
    })?;
    remove.set(
       "update",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, user: Opt<String>| {
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, user: Opt<Option<String>>| {
          let Some(shown) = tab.shown.borrow().clone() else {
             return;
          };
-         if user.0.is_none_or(|user| user == shown.user) {
+         if user.0.flatten().is_none_or(|user| user == shown.user) {
             show_tab(&ctx, &tab, shown.user, TabShow::Refresh);
          }
       })?,
@@ -921,6 +1180,7 @@ fn page_button<'js>(
    ModalButton {
       label,
       danger,
+      primary: false,
       on_press: Arc::new(move || invoke_page_button(btn_id, None)),
    }
 }
@@ -1043,6 +1303,7 @@ fn profile_sections<'js>(
                buttons: vec![ModalButton {
                   label,
                   danger: false,
+                  primary: false,
                   on_press: Arc::new(move || {
                      modal::open_prompt(Prompt {
                         title:     title.clone(),
@@ -1079,29 +1340,743 @@ fn profile_sections<'js>(
    Ok(sections)
 }
 
-/// `phoenix.ui.hide`. Desktop knows one id, the composer's gift button.
+/// `phoenix.ui.hide`. `dm.call` hides the voice and video buttons together,
+/// since one function builds both.
 fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_HIDE: AtomicU64 = AtomicU64::new(1);
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return noop_handle(ctx);
+   }
+   match id {
+      "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
+      "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
+      _ => noop_handle(ctx),
+   }
+}
+
+/// A remover for `hold`, or one that does nothing where this build lacks it.
+fn hold_handle<'js>(ctx: &Ctx<'js>, plugin: &str, hold: Hold) -> rquickjs::Result<Function<'js>> {
+   let Some(id) = holds::take(plugin, hold) else {
+      return noop_handle(ctx);
+   };
+   Function::new(ctx.clone(), move || holds::release(id))
+}
+
+/// `phoenix.ui.collapseChannels`: the channel sidebar stays collapsed while
+/// any plugin holds it.
+fn collapse_channels<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   hold_handle(ctx, plugin, Hold::CollapsedChannels)
+}
+
+/// `phoenix.ui.stayAfterForward`: forwarding to one destination stays in the
+/// current channel while any plugin holds it.
+fn stay_after_forward<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   hold_handle(ctx, plugin, Hold::StayAfterForward)
+}
+
+fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
+   let object = Object::new(ctx.clone())?;
+   for (name, tweak) in [
+      ("keepPlayingInVoice", Tweak::NoAutoPause),
+      ("keepActivityWhenIdle", Tweak::IdleActivity),
+   ] {
+      if spotify::ready(tweak) {
+         let owner = plugin.to_owned();
+         object.set(
+            name,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+               hold_handle(&ctx, &owner, Hold::Spotify(tweak))
+            })?,
+         )?;
+      }
+   }
+   Ok(object)
+}
+
+/// `phoenix.ui.addHeaderButton`: a button after the member list toggle in the
+/// channel header toolbar. `update` changes its icon or label.
+fn add_header_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
+
+   let icon = options.get::<_, Option<String>>("icon")?;
+   let label = options
+      .get::<_, Option<String>>("label")?
+      .unwrap_or_default();
+   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let on_press = options.get::<_, Function<'js>>("onPress")?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let Some(icon) = context_menu::map_icon(icon.as_deref()).filter(|_| toolbar::ready()) else {
+      return noop_handle(ctx);
+   };
+   let id = NEXT_BUTTON.fetch_add(1, Ordering::Relaxed);
+   registry
+      .header_buttons
+      .borrow_mut()
+      .push((id, plugin.to_owned(), on_press));
+   drop(registry);
+   toolbar::set(id, icon, label, priority);
+
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      registry
+         .header_buttons
+         .borrow_mut()
+         .retain(|(held, ..)| *held != id);
+      toolbar::remove(id);
+   })?;
+   remove.set(
+      "update",
+      Function::new(
+         ctx.clone(),
+         move |patch: Object<'js>| -> rquickjs::Result<()> {
+            let Some(mut button) = toolbar::get(id) else {
+               return Ok(());
+            };
+            if let Some(icon) = patch.get::<_, Option<String>>("icon")? {
+               button.icon = context_menu::map_icon(Some(&icon)).unwrap_or(button.icon);
+            }
+            if let Some(label) = patch.get::<_, Option<String>>("label")? {
+               button.label = label;
+            }
+            toolbar::set(id, button.icon, button.label, button.priority);
+            Ok(())
+         },
+      )?,
+   )?;
+   Ok(remove)
+}
+
+/// Runs the `onPress` of header button `id`.
+pub fn press_header_button(engine: &Engine, id: u64) {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return;
+      };
+      let found = registry
+         .header_buttons
+         .borrow()
+         .iter()
+         .find(|(held, ..)| *held == id)
+         .map(|(_, plugin, press)| (plugin.clone(), press.clone()));
+      drop(registry);
+      let Some((plugin, press)) = found else {
+         return;
+      };
+      let Ok(arg) = build_message_context(&ctx, 0, 0, false) else {
+         return;
+      };
+      if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         log::error!("[{plugin}] addHeaderButton onPress: {err}");
+      }
+   });
+}
+
+/// `phoenix.ui.addComposerButton`: a button ahead of the chat bar's own, or
+/// `phoenix.ui.addAccountButton`, ahead of Mute in the account row, by
+/// `place`. `update` changes its label, tint or icon until it is removed.
+/// Where the account row isn't hooked, and for a plugin no longer loaded, it
+/// returns a handle that does nothing.
+fn add_composer_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+   place: composer::buttons::Place,
+) -> rquickjs::Result<Function<'js>> {
+   use composer::buttons::{
+      self,
+      Button,
+   };
+
+   enum Tint {
+      Keep,
+      Clear,
+      Set(u32),
+   }
+
+   static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
+
+   let label = options.get::<_, String>("label")?;
+   let tint = options.get::<_, Option<u32>>("tint")?;
+   let icon = composer_icon(options.get::<_, Option<String>>("icon")?);
+   let on_press = options.get::<_, Function<'js>>("onPress")?;
+   if place == buttons::Place::Account && !buttons::account_hooked() {
+      log::warn!("[{plugin}] addAccountButton: the account row isn't hooked on this build");
+      return noop_handle(ctx);
+   }
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return noop_handle(ctx);
+   }
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let id = NEXT_BUTTON.fetch_add(1, Ordering::Relaxed);
+   registry
+      .composer_buttons
+      .borrow_mut()
+      .push((id, plugin.to_owned(), on_press));
+   drop(registry);
+   let state = Rc::new(RefCell::new((label.clone(), tint, icon)));
+   buttons::set(place, Button {
+      id,
+      label,
+      tint,
+      icon,
+   });
+
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      registry
+         .composer_buttons
+         .borrow_mut()
+         .retain(|(held, ..)| *held != id);
+      buttons::remove(&[id]);
+   })?;
+   remove.set(
+      "update",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, patch: Object<'js>| -> rquickjs::Result<()> {
+            // Reading the patch runs its getters, which can update or remove
+            // this button, so it is read in full before anything is borrowed.
+            let label = patch.get::<_, Option<String>>("label")?;
+            // `tint: null` resets the tint, and no `tint` keeps it.
+            let tint = if patch.contains_key("tint")? {
+               patch
+                  .get::<_, Option<u32>>("tint")?
+                  .map_or(Tint::Clear, Tint::Set)
+            } else {
+               Tint::Keep
+            };
+            let icon = patch.get::<_, Option<String>>("icon")?;
+            // A removed button stays removed, so an update can't draw it back
+            // without its press.
+            let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+               return Ok(());
+            };
+            let live = registry
+               .composer_buttons
+               .borrow()
+               .iter()
+               .any(|(held, ..)| *held == id);
+            drop(registry);
+            if !live {
+               return Ok(());
+            }
+            let button = {
+               let mut state = state.borrow_mut();
+               if let Some(label) = label {
+                  state.0 = label;
+               }
+               match tint {
+                  Tint::Keep => {},
+                  Tint::Clear => state.1 = None,
+                  Tint::Set(tint) => state.1 = Some(tint),
+               }
+               if let Some(icon) = icon {
+                  state.2 = composer_icon(Some(icon));
+               }
+               Button {
+                  id,
+                  label: state.0.clone(),
+                  tint: state.1,
+                  icon: state.2,
+               }
+            };
+            buttons::set(place, button);
+            Ok(())
+         },
+      )?,
+   )?;
+   Ok(remove)
+}
+
+/// A composer button's icon when it is SVG source, which Desktop draws. A
+/// `res://` Mana icon has no SVG to draw, so the button shows its label.
+fn composer_icon(icon: Option<String>) -> Option<&'static str> {
+   icon
+      .filter(|icon| icon.contains("<svg"))
+      .and_then(|svg| crate::icons::register(&svg))
+}
+
+/// A press of a `phoenix.ui.addUserPanel` button, kept until its panel is
+/// drawn anew, hidden or removed.
+pub struct UserPanelPress<'js> {
+   pub button:   u64,
+   pub panel:    u64,
+   pub plugin:   String,
+   pub on_press: Function<'js>,
+}
+
+/// A panel's text and its buttons' labels, icons and presses, as a plugin
+/// passed them.
+struct PanelSpec<'js> {
+   image:    Option<String>,
+   title:    String,
+   subtitle: String,
+   progress: Option<crate::user_panel::Progress>,
+   buttons:  Vec<ButtonSpec<'js>>,
+}
+
+struct ButtonSpec<'js> {
+   label:    String,
+   icon:     Option<&'static str>,
+   active:   bool,
+   on_press: Function<'js>,
+}
+
+/// An image `plugin` may not draw is left out.
+fn read_panel<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   panel: &Object<'js>,
+) -> rquickjs::Result<PanelSpec<'js>> {
+   let mut buttons = Vec::new();
+   if let Some(list) = panel.get::<_, Option<Array<'js>>>("buttons")? {
+      for button in list.iter::<Object<'js>>() {
+         let button = button?;
+         buttons.push(ButtonSpec {
+            label:    button.get::<_, String>("label")?,
+            icon:     composer_icon(button.get::<_, Option<String>>("icon")?),
+            active:   button.get::<_, Option<bool>>("active")?.unwrap_or(false),
+            on_press: button.get::<_, Function<'js>>("onPress")?,
+         });
+      }
+   }
+   let progress = match panel.get::<_, Option<Object<'js>>>("progress")? {
+      Some(progress) => {
+         #[expect(clippy::cast_possible_truncation, reason = "a fraction from 0 to 1")]
+         let value = progress.get::<_, f64>("value")?.clamp(0.0, 1.0) as f32;
+         Some(crate::user_panel::Progress {
+            value,
+            start: progress.get::<_, Option<String>>("start")?.unwrap_or_default(),
+            end: progress.get::<_, Option<String>>("end")?.unwrap_or_default(),
+         })
+      },
+      None => None,
+   };
+   Ok(PanelSpec {
+      image: panel
+         .get::<_, Option<String>>("image")?
+         .filter(|uri| phoenix_runtime::js::image_allowed(ctx, plugin, uri)),
+      title: panel.get::<_, String>("title")?,
+      subtitle: panel.get::<_, Option<String>>("subtitle")?.unwrap_or_default(),
+      progress,
+      buttons,
+   })
+}
+
+/// Draws `spec` as panel `id`, replacing its buttons' presses.
+fn show_panel<'js>(registry: &Desktop<'js>, plugin: &str, id: u64, spec: PanelSpec<'js>) {
+   static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
+
+   let mut presses = registry.user_panel_buttons.borrow_mut();
+   presses.retain(|press| press.panel != id);
+   let mut buttons = Vec::with_capacity(spec.buttons.len());
+   for spec in spec.buttons {
+      let button = NEXT_BUTTON.fetch_add(1, Ordering::Relaxed);
+      presses.push(UserPanelPress {
+         button,
+         panel: id,
+         plugin: plugin.to_owned(),
+         on_press: spec.on_press,
+      });
+      buttons.push(crate::user_panel::Button {
+         id:     button,
+         label:  spec.label,
+         icon:   spec.icon,
+         active: spec.active,
+      });
+   }
+   drop(presses);
+   crate::user_panel::set(crate::user_panel::Panel {
+      id,
+      image: spec.image,
+      title: spec.title,
+      subtitle: spec.subtitle,
+      progress: spec.progress,
+      buttons,
+   });
+}
+
+/// Takes panel `id` and its presses away.
+fn hide_panel(registry: &Desktop<'_>, id: u64) {
+   registry
+      .user_panel_buttons
+      .borrow_mut()
+      .retain(|press| press.panel != id);
+   crate::user_panel::remove(&[id]);
+}
+
+/// `phoenix.ui.addUserPanel`: a panel above the account row until the
+/// returned remover runs, which `update` redraws (or hides, given `null`).
+/// `{ before, after, hidden }`, the rows drawn around a view and whether the
+/// view itself is.
+fn view_spec(patch: &Object<'_>) -> crate::views::Spec {
+   let pieces = |key: &str| {
+      patch
+         .get::<_, Value<'_>>(key)
+         .ok()
+         .and_then(|value| parse_rendered(&value, 0))
+         .map_or_default(|rendered| vec![rendered.piece()])
+   };
+   crate::views::Spec {
+      before: pieces("before"),
+      after:  pieces("after"),
+      hidden: patch
+         .get::<_, Option<bool>>("hidden")
+         .ok()
+         .flatten()
+         .unwrap_or(false),
+   }
+}
+
+fn patch_view<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   name: &str,
+   patch: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let id = crate::views::add(plugin, name, view_spec(patch))
+      .map_err(|err| Exception::throw_message(ctx, &format!("patchView: {err}")))?;
+   let owner = plugin.to_owned();
+   let remove = Function::new(ctx.clone(), move || crate::views::remove(Some(id), &owner))?;
+   remove.set(
+      "update",
+      Function::new(ctx.clone(), move |patch: Object<'js>| {
+         crate::views::update(id, view_spec(&patch));
+      })?,
+   )?;
+   Ok(remove)
+}
+
+fn add_user_panel<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   panel: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_PANEL: AtomicU64 = AtomicU64::new(1);
+
+   let spec = read_panel(ctx, plugin, panel)?;
+   let id = NEXT_PANEL.fetch_add(1, Ordering::Relaxed);
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      registry.user_panels.borrow_mut().retain(|&(held, _)| held != id);
+      hide_panel(&registry, id);
+   })?;
+   let owner = plugin.to_owned();
+   remove.set(
+      "update",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, panel: Value<'js>| -> rquickjs::Result<()> {
+            let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+               return Ok(());
+            };
+            if !registry.user_panels.borrow().iter().any(|&(held, _)| held == id) {
+               return Ok(());
+            }
+            let Some(panel) = panel.as_object() else {
+               hide_panel(&registry, id);
+               return Ok(());
+            };
+            let spec = read_panel(&ctx, &owner, panel)?;
+            // Reading the panel runs its getters, which can remove it.
+            if registry.user_panels.borrow().iter().any(|&(held, _)| held == id) {
+               show_panel(&registry, &owner, id, spec);
+            }
+            Ok(())
+         },
+      )?,
+   )?;
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return Ok(remove);
+   }
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return Ok(remove);
+   };
+   registry.user_panels.borrow_mut().push((id, plugin.to_owned()));
+   show_panel(&registry, plugin, id, spec);
+   Ok(remove)
+}
+
+/// Runs the press of panel button `id`.
+pub fn press_user_panel_button(engine: &Engine, id: u64) {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return;
+      };
+      let found = registry
+         .user_panel_buttons
+         .borrow()
+         .iter()
+         .find(|press| press.button == id)
+         .map(|press| (press.plugin.clone(), press.on_press.clone()));
+      drop(registry);
+      let Some((plugin, press)) = found else {
+         return;
+      };
+      if let Err(err) = press.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{plugin}] addUserPanel onPress: {err}");
+      }
+   });
+}
+
+/// Drops the user panels `plugin` added.
+pub fn unload_user_panels(registry: &Desktop<'_>, plugin: &str) {
+   let mut gone = Vec::new();
+   registry.user_panels.borrow_mut().retain(|(id, owner)| {
+      let held = owner == plugin;
+      if held {
+         gone.push(*id);
+      }
+      !held
+   });
+   registry
+      .user_panel_buttons
+      .borrow_mut()
+      .retain(|press| press.plugin != plugin);
+   crate::user_panel::remove(&gone);
+}
+
+/// Drops the composer and account buttons `plugin` added.
+pub fn unload_composer_buttons(registry: &Desktop<'_>, plugin: &str) {
+   let mut gone = Vec::new();
+   registry
+      .composer_buttons
+      .borrow_mut()
+      .retain(|&(id, ref owner, _)| {
+         let held = owner == plugin;
+         if held {
+            gone.push(id);
+         }
+         !held
+      });
+   composer::buttons::remove(&gone);
+}
+
+/// Runs the `onPress` of composer or account button `id`.
+pub fn press_composer_button(engine: &Engine, id: u64) {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return;
+      };
+      let found = registry
+         .composer_buttons
+         .borrow()
+         .iter()
+         .find(|(held, ..)| *held == id)
+         .map(|(_, plugin, press)| (plugin.clone(), press.clone()));
+      drop(registry);
+      let Some((plugin, press)) = found else {
+         return;
+      };
+      let Ok(arg) = build_message_context(&ctx, 0, 0, false) else {
+         return;
+      };
+      if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         log::error!("[{plugin}] button onPress: {err}");
+      }
+   });
+}
+
+/// `phoenix.ui.addServerListButton`: a button under Home in the server list.
+/// `update` changes its label until it is removed. Where the server list was
+/// not hooked, it returns a handle that does nothing.
+fn add_server_list_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   use server_list::Button;
+
+   static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
+
+   let label = options.get::<_, String>("label")?;
+   let on_press = options.get::<_, Function<'js>>("onPress")?;
+   if !server_list::ready() || ctx.userdata::<Desktop<'js>>().is_none() {
+      return noop_handle(ctx);
+   }
+   let id = NEXT_BUTTON.fetch_add(1, Ordering::Relaxed);
+   // Whether the button is still registered, read before drawing anew.
+   let held = move |ctx: &Ctx<'js>| {
+      ctx.userdata::<Desktop<'js>>().is_some_and(|registry| {
+         registry
+            .rail_buttons
+            .borrow()
+            .iter()
+            .any(|(known, ..)| *known == id)
+      })
+   };
+
+   // The handle is whole before the button shows, so a failure leaves none.
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      registry
+         .rail_buttons
+         .borrow_mut()
+         .retain(|(known, ..)| *known != id);
+      drop(registry);
+      server_list::remove(&[id]);
+   })?;
+   remove.set(
+      "update",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, patch: Object<'js>| -> rquickjs::Result<()> {
+            // Read first: a `label` getter may remove the button.
+            let label = patch.get::<_, Option<String>>("label")?;
+            if let Some(label) = label
+               && held(&ctx)
+            {
+               server_list::set(Button { id, label });
+            }
+            Ok(())
+         },
+      )?,
+   )?;
 
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return noop_handle(ctx);
    };
-   if id != "composer.gift" || !composer::hide_gift(true) {
-      return noop_handle(ctx);
+   registry
+      .rail_buttons
+      .borrow_mut()
+      .push((id, plugin.to_owned(), on_press));
+   drop(registry);
+   server_list::set(Button { id, label });
+   Ok(remove)
+}
+
+/// Drops the server list buttons `plugin` added.
+pub fn unload_rail_buttons(registry: &Desktop<'_>, plugin: &str) {
+   let mut gone = Vec::new();
+   registry
+      .rail_buttons
+      .borrow_mut()
+      .retain(|&(id, ref owner, _)| {
+         let held = owner == plugin;
+         if held {
+            gone.push(id);
+         }
+         !held
+      });
+   server_list::remove(&gone);
+}
+
+/// Runs the `onPress` of server list button `id`.
+pub fn press_server_list_button(engine: &Engine, id: u64) {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return;
+      };
+      let found = registry
+         .rail_buttons
+         .borrow()
+         .iter()
+         .find(|(held, ..)| *held == id)
+         .map(|(_, plugin, press)| (plugin.clone(), press.clone()));
+      drop(registry);
+      let Some((plugin, press)) = found else {
+         return;
+      };
+      if let Err(err) = press.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{plugin}] addServerListButton onPress: {err}");
+      }
+   });
+}
+
+/// `phoenix.ui.addShortcut`: `run` for a letter or digit pressed with Ctrl or
+/// Alt while Discord is focused, which Discord then never sees.
+fn add_shortcut<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_SHORTCUT: AtomicU64 = AtomicU64::new(1);
+
+   let key = options.get::<_, String>("key")?;
+   let flag = |name: &str| -> rquickjs::Result<bool> {
+      Ok(options.get::<_, Option<bool>>(name)?.unwrap_or(false))
+   };
+   let shortcut = Shortcut {
+      key:   match key.as_bytes() {
+         [key] if key.is_ascii_alphanumeric() => key.to_ascii_uppercase(),
+         _ => {
+            return Err(Exception::throw_type(
+               ctx,
+               &format!("shortcut key {key:?} is not one letter or digit"),
+            ));
+         },
+      },
+      ctrl:  flag("ctrl")?,
+      shift: flag("shift")?,
+      alt:   flag("alt")?,
+   };
+   if !shortcut.ctrl && !shortcut.alt {
+      return Err(Exception::throw_type(
+         ctx,
+         "a shortcut needs ctrl or alt, or it would take typed text",
+      ));
    }
-   let hold = NEXT_HIDE.fetch_add(1, Ordering::Relaxed);
-   registry.hides.borrow_mut().push((hold, plugin.to_owned()));
+   let run = options.get::<_, Function<'js>>("run")?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let id = NEXT_SHORTCUT.fetch_add(1, Ordering::Relaxed);
+   registry
+      .shortcuts
+      .borrow_mut()
+      .push((id, plugin.to_owned(), shortcut, run));
+   shortcuts::hold(shortcut);
    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
          return;
       };
-      let mut hides = registry.hides.borrow_mut();
-      let before = hides.len();
-      hides.retain(|(held, _)| *held != hold);
-      if hides.len() != before {
-         composer::hide_gift(false);
+      let mut held = registry.shortcuts.borrow_mut();
+      let before = held.len();
+      held.retain(|(existing, ..)| *existing != id);
+      if held.len() != before {
+         shortcuts::release(shortcut);
       }
    })
+}
+
+/// Runs the `phoenix.ui.addShortcut` handlers for `shortcut`.
+pub fn run_shortcut(engine: &Engine, shortcut: Shortcut) {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return;
+      };
+      let handlers = registry
+         .shortcuts
+         .borrow()
+         .iter()
+         .filter(|(_, _, key, _)| *key == shortcut)
+         .map(|(_, plugin, _, run)| (plugin.clone(), run.clone()))
+         .collect::<Vec<_>>();
+      drop(registry);
+      for (plugin, run) in handlers {
+         if let Err(err) = run.call::<_, Value<'_>>(()).catch(&ctx) {
+            log::error!("[{plugin}] shortcut: {err}");
+         }
+      }
+   });
 }
 
 /// `phoenix.ui.onEvent`. Desktop sends `rowDoubleTap`, on message rows.
@@ -1174,8 +2149,96 @@ fn drop_page_buttons(ctx: &Ctx<'_>, owner: u64) {
    }
 }
 
-/// Wires desktop `phoenix.ui`, `phoenix.messages.onSend` / `onEmojiPick`, and
-/// `phoenix.commands` onto the plugin's API objects.
+/// `phoenix.ui.toast`, as a banner named after the plugin.
+fn toast(plugin: &str, message: &str) {
+   if notices::show(Notice::plain(plugin, message, None)).is_some() {
+      log::info!("[toast] {plugin}: {message}");
+   } else {
+      phoenix_ui_desktop::toast(message);
+   }
+}
+
+/// `phoenix.ui.notify`, as a banner named after the plugin. Returns a function
+/// that dismisses it.
+fn notify<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let title = options
+      .get::<_, Option<String>>("title")?
+      .unwrap_or_default();
+   let body = options.get::<_, Option<String>>("body")?;
+   let accent = options.get::<_, Option<f64>>("accent")?.map(to_argb);
+   let duration = match options.get::<_, Option<f64>>("durationMs")? {
+      Some(ms) if ms <= 0.0 => None,
+      Some(ms) => Some(Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(notices::DURATION)),
+      None => Some(notices::DURATION),
+   };
+   let on_press = options.get::<_, Option<Function<'js>>>("onPress")?;
+   let round = options.get::<_, Option<String>>("imageShape")?.as_deref() != Some("square");
+   let picture = options
+      .get::<_, Option<String>>("image")?
+      .filter(|url| {
+         let allowed =
+            url.starts_with("https://") && phoenix_runtime::js::image_allowed(ctx, plugin, url);
+         if !allowed {
+            log::warn!(
+               "[{plugin}] notify: no picture from {}",
+               url_host(url).as_deref().unwrap_or("that URL")
+            );
+         }
+         allowed
+      })
+      .map(|url| notices::Picture { url, round });
+   let Some(id) = notices::show(Notice {
+      source: plugin.to_owned(),
+      title: title.clone(),
+      body: body.clone(),
+      accent,
+      duration,
+      pressable: on_press.is_some(),
+      picture,
+   }) else {
+      phoenix_ui_desktop::notify(&title, body.as_deref());
+      return noop_handle(ctx);
+   };
+   log::info!("[notify] {plugin}: {title}");
+   if let Some(on_press) = on_press
+      && let Some(registry) = ctx.userdata::<Desktop<'js>>()
+   {
+      let mut presses = registry.notices.borrow_mut();
+      presses.retain(|shown, _| notices::is_shown(*shown));
+      presses.insert(id, (plugin.to_owned(), on_press));
+   }
+   let dismiss = Function::new(ctx.clone(), move || notices::dismiss(id))?;
+   dismiss.set(
+      "close",
+      Function::new(ctx.clone(), move || notices::dismiss(id))?,
+   )?;
+   Ok(dismiss)
+}
+
+/// Runs the `onPress` of banner `id`, whose Open button was pressed.
+pub fn press_notice(id: u64) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, on_press)) = ctx
+         .userdata::<Desktop<'_>>()
+         .and_then(|registry| registry.notices.borrow_mut().remove(&id))
+      else {
+         return;
+      };
+      if let Err(err) = on_press.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{plugin}] notify onPress: {err}");
+      }
+   });
+}
+
+/// Wires desktop `phoenix.ui`, `phoenix.messages.onSend` / `onEmojiPick` /
+/// `onStickerPick`, and `phoenix.commands` onto the plugin's API objects.
 pub fn desktop_patch_api<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -1198,18 +2261,18 @@ pub fn desktop_patch_api<'js>(
          move |ctx: Ctx<'js>, _function: Opt<Value<'js>>| on_emoji_pick(&ctx, &name),
       )?,
    )?;
-   let commands = Object::new(ctx.clone())?;
-   commands.set(
-      "register",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, _options: Opt<Value<'js>>| {
-         noop_handle(&ctx)
-      })?,
+   let name = plugin.to_owned();
+   messages.set(
+      "onStickerPick",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, function: Function<'js>| on_sticker_pick(&ctx, &name, function),
+      )?,
    )?;
-   commands.set(
-      "list",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>| rquickjs::Array::new(ctx))?,
-   )?;
-   api.set("commands", commands)?;
+   api.set("commands", commands::object(ctx, plugin)?)?;
+   api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
+   api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
+   api.set("spotify", spotify_object(ctx, plugin)?)?;
    api.set("ui", desktop_ui_object(ctx, plugin)?)
 }
 
@@ -1219,10 +2282,11 @@ pub fn desktop_patch_api<'js>(
 )]
 pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let ui = Object::new(ctx.clone())?;
+   let toast_owner = plugin.to_owned();
    ui.set(
       "toast",
-      Function::new(ctx.clone(), |message: String| {
-         phoenix_ui_desktop::toast(&message);
+      Function::new(ctx.clone(), move |message: String| {
+         toast(&toast_owner, &message);
       })?,
    )?;
    ui.set(
@@ -1232,15 +2296,28 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
       })?,
    )?;
+   let link_owner = plugin.to_owned();
+   ui.set(
+      "openUrl",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String| {
+         if !granted(&ctx, &link_owner).is_some_and(|permissions| permissions.link(&url)) {
+            return Err(Exception::throw_message(
+               &ctx,
+               &format!(
+                  "{}: links off Discord need http on the plugin's // @permissions line",
+                  url_host(&url).as_deref().unwrap_or("openUrl")
+               ),
+            ));
+         }
+         phoenix_ui_desktop::open_url(&url)
+            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+      })?,
+   )?;
+   let notify_owner = plugin.to_owned();
    ui.set(
       "notify",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
-         let title = options
-            .get::<_, Option<String>>("title")?
-            .unwrap_or_default();
-         let body = options.get::<_, Option<String>>("body")?;
-         phoenix_ui_desktop::notify(&title, body.as_deref());
-         noop_handle(&ctx)
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         notify(&ctx, &notify_owner, &options)
       })?,
    )?;
 
@@ -1252,6 +2329,44 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   let idle_owner = plugin.to_owned();
+   ui.set(
+      "disableCallIdle",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+         disable_call_idle(&ctx, &idle_owner, &name)
+      })?,
+   )?;
+
+   let panel_owner = plugin.to_owned();
+   ui.set(
+      "addUserPanel",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, panel: Object<'js>| {
+         add_user_panel(&ctx, &panel_owner, &panel)
+      })?,
+   )?;
+
+   let view_owner = plugin.to_owned();
+   ui.set(
+      "patchView",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, name: String, patch: Object<'js>| {
+            patch_view(&ctx, &view_owner, &name, &patch)
+         },
+      )?,
+   )?;
+
+   for (name, hold) in [
+      ("unlockAvatarViewer", Hold::AvatarViewer),
+      ("unlockStreamQuality", Hold::StreamQuality),
+   ] {
+      let owner = plugin.to_owned();
+      ui.set(
+         name,
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| hold_handle(&ctx, &owner, hold))?,
+      )?;
+   }
+
    let owner = plugin.to_owned();
    ui.set(
       "addMessageAccessory",
@@ -1260,7 +2375,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
-   for place in [Place::Members, Place::Headers] {
+   for place in [Place::Members, Place::Headers, Place::Channels] {
       let owner = plugin.to_owned();
       ui.set(
          api_name(place),
@@ -1269,6 +2384,21 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          })?,
       )?;
    }
+
+   let tooltip_owner = plugin.to_owned();
+   ui.set(
+      "addServerTooltip",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_server_tooltip(&ctx, &tooltip_owner, &options)
+      })?,
+   )?;
+   let rail_owner = plugin.to_owned();
+   ui.set(
+      "addServerListButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_server_list_button(&ctx, &rail_owner, &options)
+      })?,
+   )?;
 
    let action_owner = plugin.to_owned();
    ui.set(
@@ -1301,6 +2431,31 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          hide(&ctx, &hide_owner, &id)
       })?,
    )?;
+   if sidebar::ready() {
+      let collapse_owner = plugin.to_owned();
+      ui.set(
+         "collapseChannels",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            collapse_channels(&ctx, &collapse_owner)
+         })?,
+      )?;
+   }
+   if forward::ready() {
+      let stay_owner = plugin.to_owned();
+      ui.set(
+         "stayAfterForward",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            stay_after_forward(&ctx, &stay_owner)
+         })?,
+      )?;
+   }
+   let shortcut_owner = plugin.to_owned();
+   ui.set(
+      "addShortcut",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_shortcut(&ctx, &shortcut_owner, &options)
+      })?,
+   )?;
    let event_owner = plugin.to_owned();
    ui.set(
       "onEvent",
@@ -1314,9 +2469,38 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
 
    // Graceful no-op shims for remaining mobile UI-op surfaces so cross-platform
    // plugins load without throwing on desktop.
-   for slot_fn in [
+   let header_owner = plugin.to_owned();
+   ui.set(
       "addHeaderButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_header_button(&ctx, &header_owner, &options)
+      })?,
+   )?;
+   let composer_owner = plugin.to_owned();
+   ui.set(
       "addComposerButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_composer_button(
+            &ctx,
+            &composer_owner,
+            &options,
+            composer::buttons::Place::Composer,
+         )
+      })?,
+   )?;
+   let account_owner = plugin.to_owned();
+   ui.set(
+      "addAccountButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_composer_button(
+            &ctx,
+            &account_owner,
+            &options,
+            composer::buttons::Place::Account,
+         )
+      })?,
+   )?;
+   for slot_fn in [
       "addProfileSection",
       "patchProps",
       "onNode",
@@ -1342,16 +2526,18 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          Function::new(ctx.clone(), |ctx: Ctx<'js>| Value::new_null(ctx))?,
       )?;
    }
+   let dialog_owner = plugin.to_owned();
    ui.set(
       "choose",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
-         choose_dialog(&ctx, &options)
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         choose_dialog(&ctx, &dialog_owner, &options)
       })?,
    )?;
+   let sheet_owner = plugin.to_owned();
    ui.set(
       "showSheet",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
-         sheet_dialog(&ctx, &options)
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         sheet_dialog(&ctx, &sheet_owner, &options)
       })?,
    )?;
    Ok(ui)
@@ -1361,6 +2547,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
 /// was dismissed.
 fn choose_dialog<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let title = options.get::<_, Option<String>>("title")?;
@@ -1374,12 +2561,13 @@ fn choose_dialog<'js>(
    }
    let body = message.map(|text| ModalSection::Text { title: None, text });
    let title = title.unwrap_or_else(|| "Sunbird".to_owned());
-   in_background(ctx, move || answer(title, body, items))
+   in_background(ctx, plugin, move || answer(title, body, items))
 }
 
 /// `phoenix.ui.showSheet` as a native Mana modal with the code viewer.
 fn sheet_dialog<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let title = options.get::<_, Option<String>>("title")?;
@@ -1398,7 +2586,7 @@ fn sheet_dialog<'js>(
       highlight,
    };
    let title = title.unwrap_or_else(|| "Sunbird".to_owned());
-   in_background(ctx, move || answer(title, Some(body), items))
+   in_background(ctx, plugin, move || answer(title, Some(body), items))
 }
 
 /// Opens a choose dialog and waits for the picked index, -1 when it is
@@ -1436,21 +2624,18 @@ fn parse_choice_options<'js>(options: &Object<'js>) -> rquickjs::Result<Vec<moda
       .collect())
 }
 
-/// Runs registered `phoenix.messages.onSend` hooks against the JSON payload
-/// of an outgoing `POST /channels/<channel_id>/messages` request on desktop.
+/// Runs a plugin command the message types out, then the
+/// `phoenix.messages.onSend` hooks, against the JSON payload of an outgoing
+/// `POST /channels/<channel_id>/messages` request on desktop.
 pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> RequestAction {
    engine.with(|ctx| {
-      let Some(registry) = ctx.userdata::<Registry<'_>>() else {
-         return RequestAction::Pass;
-      };
-      let interceptors = registry
-         .interceptors
-         .borrow()
-         .iter()
-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
-         .collect::<Vec<_>>();
-      drop(registry);
-      if interceptors.is_empty() {
+      let hooked = ctx
+         .userdata::<Registry<'_>>()
+         .is_some_and(|registry| !registry.interceptors.borrow().is_empty());
+      let commanded = ctx
+         .userdata::<Desktop<'_>>()
+         .is_some_and(|registry| !registry.commands.borrow().is_empty());
+      if !hooked && !commanded && !phoenix_runtime::wasm_intercepts_sends() {
          return RequestAction::Pass;
       }
       let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1463,28 +2648,20 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
       else {
          return RequestAction::Pass;
       };
-      let Ok(argument) = Object::new(ctx.clone()) else {
-         return RequestAction::Pass;
+      let typed = match commands::typed(&original) {
+         Some((name, args)) => commands::run(&ctx, name, args, channel_id),
+         None => Outcome::Unknown,
       };
-      let _ = argument.set("channelId", channel_id);
-
-      let mut value = original.clone();
-      for (plugin, function) in interceptors {
-         match function
-            .call::<_, Value<'_>>((value.clone(), argument.clone()))
-            .catch(&ctx)
-         {
-            Ok(result) if result.as_bool() == Some(false) => {
-               return RequestAction::Drop;
-            },
-            Ok(result) => {
-               if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
-                  value = text;
-               }
-            },
-            Err(err) => log::error!("[{plugin}] onSend: {err}"),
-         }
-      }
+      let value = match typed {
+         Outcome::Unknown => original.clone(),
+         Outcome::Nothing => return RequestAction::Drop,
+         Outcome::Send(text) => text,
+      };
+      let Some(value) = intercept_text(&ctx, channel_id, value)
+         .and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
+      else {
+         return RequestAction::Drop;
+      };
       if value == original {
          return RequestAction::Pass;
       }
@@ -1493,6 +2670,49 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
       }
       serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
    })
+}
+
+/// The context `onSend` hooks and commands get for a message to `channel_id`.
+pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<Object<'js>> {
+   let argument = Object::new(ctx.clone())?;
+   argument.set("channelId", channel_id)?;
+   argument.set("currentUserId", Value::new_null(ctx.clone()))?;
+   argument.set("reply", Function::new(ctx.clone(), String::new)?)?;
+   Ok(argument)
+}
+
+/// `text` after every `phoenix.messages.onSend` hook, or `None` when one
+/// cancels the send.
+pub fn intercept_text(ctx: &Ctx<'_>, channel_id: &str, text: String) -> Option<String> {
+   let interceptors = ctx.userdata::<Registry<'_>>().map_or_default(|registry| {
+      registry
+         .interceptors
+         .borrow()
+         .iter()
+         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
+         .collect::<Vec<_>>()
+   });
+   if interceptors.is_empty() {
+      return Some(text);
+   }
+   let argument = send_context(ctx, channel_id).ok()?;
+   let mut value = text;
+   for (plugin, function) in interceptors {
+      restart_budget(ctx);
+      match function
+         .call::<_, Value<'_>>((value.clone(), argument.clone()))
+         .catch(ctx)
+      {
+         Ok(result) if result.as_bool() == Some(false) => return None,
+         Ok(result) => {
+            if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
+               value = text;
+            }
+         },
+         Err(err) => log::error!("[{plugin}] onSend: {err}"),
+      }
+   }
+   Some(value)
 }
 
 /// Counts the handler toward the emoji unlock. Desktop has no picker presses
@@ -1519,31 +2739,93 @@ fn on_emoji_pick<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function
    })
 }
 
+fn on_sticker_pick<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   function: Function<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT: AtomicU64 = AtomicU64::new(0);
+
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   let registry = ctx
+      .userdata::<Desktop<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+   registry
+      .sticker_pickers
+      .borrow_mut()
+      .push((id, plugin.to_owned(), function));
+   sticker::set_active(true);
+   drop(registry);
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         let mut pickers = registry.sticker_pickers.borrow_mut();
+         pickers.retain(|(existing, ..)| *existing != id);
+         sticker::set_active(!pickers.is_empty());
+      }
+   })
+}
+
+/// Offers sticker `sticker_id`, chosen in `channel_id`, to the
+/// `onStickerPick` handlers, and whether one took it.
+pub fn pick_sticker(engine: &Engine, sticker_id: u64, channel_id: u64) -> bool {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return false;
+      };
+      let handlers = registry
+         .sticker_pickers
+         .borrow()
+         .iter()
+         .map(|(_, plugin, handler)| (plugin.clone(), handler.clone()))
+         .collect::<Vec<_>>();
+      drop(registry);
+      let Ok(context) = Object::new(ctx.clone()) else {
+         return false;
+      };
+      let _ = context.set("channelId", channel_id.to_string());
+      if let Ok(reply) = Function::new(ctx.clone(), String::new) {
+         let _ = context.set("reply", reply);
+      }
+      let id = sticker_id.to_string();
+      for (plugin, handler) in handlers {
+         restart_budget(&ctx);
+         match handler
+            .call::<_, Value<'_>>((id.as_str(), context.clone()))
+            .catch(&ctx)
+         {
+            Ok(taken) if taken.as_bool() == Some(true) => return true,
+            Ok(_) => {},
+            Err(err) => log::error!("[{plugin}] onStickerPick: {err}"),
+         }
+      }
+      false
+   })
+}
+
 /// `phoenix.ui.hideCount`, until the returned remover runs.
 fn hide_count<'js>(ctx: &Ctx<'js>, plugin: &str, name: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_HIDE: AtomicU64 = AtomicU64::new(1);
-
    let count = name.parse::<Count>().map_err(|()| {
       Exception::throw_type(
          ctx,
          &format!("unknown count {name:?}, expected \"friendRequests\" or \"messageRequests\""),
       )
    })?;
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   let hold = NEXT_HIDE.fetch_add(1, Ordering::Relaxed);
-   let mut hidden = registry.hidden_counts.borrow_mut();
-   hidden.push((hold, plugin.to_owned(), count));
-   counts::hide(hidden.iter().map(|&(.., count)| count));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut hidden = registry.hidden_counts.borrow_mut();
-      hidden.retain(|&(held, ..)| held != hold);
-      counts::hide(hidden.iter().map(|&(.., count)| count));
-   })
+   hold_handle(ctx, plugin, Hold::HiddenCount(count))
+}
+
+/// `phoenix.ui.disableCallIdle`, until the returned remover runs.
+fn disable_call_idle<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   name: &str,
+) -> rquickjs::Result<Function<'js>> {
+   let timer = name.parse::<Timer>().map_err(|()| {
+      Exception::throw_type(
+         ctx,
+         &format!("unknown call idle timer {name:?}, expected \"dmCall\" or \"guildAfk\""),
+      )
+   })?;
+   hold_handle(ctx, plugin, Hold::CallIdleOff(timer))
 }
 
 pub fn on_send<'js>(

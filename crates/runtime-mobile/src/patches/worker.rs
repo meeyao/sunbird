@@ -1,11 +1,18 @@
 //! The worker thread that runs plugin callbacks, and the jobs it takes.
 
 use std::sync::{
-   OnceLock,
-   mpsc::Sender,
+   LazyLock,
+   Mutex,
+   PoisonError,
+   mpsc::{
+      self,
+      Receiver,
+      Sender,
+   },
 };
 
 use phoenix_runtime::{
+   PageEvent,
    js::Engine,
    store,
 };
@@ -32,6 +39,7 @@ use crate::{
    },
    patches::{
       ContributionId,
+      Draft,
       Outcome,
       Patches,
       Place,
@@ -40,9 +48,11 @@ use crate::{
       aids::message_id,
       banners,
       banners::BannerSpec,
+      double_tap,
       commands,
       emoji,
       menu::{
+         Answer,
          MenuItem,
          SheetBody,
       },
@@ -57,6 +67,8 @@ use crate::{
       patches,
       profile,
       targets::Target,
+      tree,
+      wasm,
    },
 };
 
@@ -110,7 +122,13 @@ pub enum Job {
       title:  Option<String>,
       body:   Option<SheetBody>,
       items:  Vec<MenuItem>,
-      answer: Sender<i32>,
+      answer: Answer,
+   },
+   /// Press wasm action `action` on `message` with its child row `child`.
+   ActionChild {
+      action:  u64,
+      child:   u32,
+      message: String,
    },
    /// Close menu `menu`, answering `index`.
    CloseMenu {
@@ -122,6 +140,22 @@ pub enum Job {
       id:       u32,
       title:    String,
       sections: Vec<PageSection>,
+   },
+   /// Push wasm page `id`, its tree drawn as `root`.
+   OpenTree {
+      id:    u32,
+      title: String,
+      root:  Draft,
+   },
+   /// Draw `root` in place of wasm page `id`'s tree.
+   ReplaceTree {
+      id:   u32,
+      root: Draft,
+   },
+   /// Pass what the user did on wasm page `page` to its plugin.
+   TreeEvent {
+      page:  u32,
+      event: PageEvent,
    },
    /// Pop plugin full-screen page `id`.
    ClosePage(u32),
@@ -137,7 +171,12 @@ pub enum Job {
    Emoji {
       input: i32,
       id:    String,
-      text:  String,
+      frame: Vec<u8>,
+   },
+   /// A press on sticker `id` in the picker, held for the `onStickerPick`
+   /// handlers.
+   Sticker {
+      id:    String,
       frame: Vec<u8>,
    },
    /// Re-apply declarative `PatchTarget::List` prop patches to live lists.
@@ -186,12 +225,33 @@ pub enum Job {
    },
 }
 
-pub static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
+/// Plugins queue jobs while they load, before `start` spawns the worker, so
+/// those jobs wait in the channel until the worker takes the receiver.
+static WORKER: LazyLock<Worker> = LazyLock::new(|| {
+   let (sender, receiver) = mpsc::channel();
+   Worker {
+      sender,
+      receiver: Mutex::new(Some(receiver)),
+   }
+});
+
+struct Worker {
+   sender:   Sender<Job>,
+   receiver: Mutex<Option<Receiver<Job>>>,
+}
+
+pub const WORKER_THREAD: &str = "phoenix-patches";
+
+pub fn take_jobs() -> Option<Receiver<Job>> {
+   WORKER
+      .receiver
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take()
+}
 
 pub fn queue(job: Job) {
-   if let Some(worker) = WORKER.get()
-      && worker.send(job).is_err()
-   {
+   if WORKER.sender.send(job).is_err() {
       log::warn!("patches: the worker is gone");
    }
 }
@@ -223,11 +283,25 @@ pub fn run(job: Job) -> Vec<Op> {
          answer,
       } => patches().open_menu(title.as_deref(), body.as_ref(), items, answer),
       Job::CloseMenu { menu, index } => patches().close_menu(menu, index),
+      Job::ActionChild {
+         action,
+         child,
+         message,
+      } => {
+         phoenix_runtime::wasm_action_press(action, Some(child), &message);
+         Vec::new()
+      },
       Job::OpenPage {
          id,
          title,
          sections,
       } => patches().open_page(id, &title, sections),
+      Job::OpenTree { id, title, root } => pages::open(id, &title, root),
+      Job::ReplaceTree { id, root } => patches().replace_tree(id, root),
+      Job::TreeEvent { page, event } => {
+         tree::event(page, event);
+         Vec::new()
+      },
       Job::ClosePage(id) => pages::close(id),
       Job::PagePress { page, index } => callback(|engine| page_press(engine, page, index)),
       Job::RefreshHidden => patches().reconcile_hidden(),
@@ -242,21 +316,12 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
       },
-      Job::Press(contribution, place) => {
-         let context = press_context(&place);
-         callback(|engine| {
-            ui_press(engine, contribution, &context);
-         })
-      },
+      Job::Press(contribution, place) => press(contribution, &place),
       Job::Suggest => patches().suggested(),
       Job::Pick { input, name } => patches().pick(input, &name),
       Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
-      Job::Emoji {
-         input,
-         id,
-         text,
-         frame,
-      } => emoji::pick(input, &id, text, &frame),
+      Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
+      Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
       Job::RefreshPropPatches => patches().refresh_list_patches(),
       Job::UpdateNode { node, props } => vec![Op::Update { id: node, props }],
       Job::ViewEvent {
@@ -276,11 +341,7 @@ pub fn run(job: Job) -> Vec<Op> {
             frame,
          )
       },
-      Job::NodeCreated { watchers, info } => {
-         callback(|engine| {
-            view::node_created(engine, &watchers, &info);
-         })
-      },
+      Job::NodeCreated { watchers, info } => node_created(&watchers, &info),
       Job::ShowBanner(spec) => patches().show_banner(spec),
       Job::FlushBanners => patches().flush_banners(),
       Job::DismissBanner(id) => banners::dismiss(id),
@@ -299,11 +360,29 @@ pub fn run(job: Job) -> Vec<Op> {
    }
 }
 
+fn node_created(watchers: &[u64], info: &NodeInfo) -> Vec<Op> {
+   if watchers.contains(&double_tap::ID) {
+      double_tap::sheet_opened(info);
+   }
+   callback(|engine| view::node_created(engine, watchers, info))
+}
+
 fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
    if let Some(engine) = phoenix_runtime::engine() {
       call(&engine);
    }
    Vec::new()
+}
+
+/// Runs `contribution`'s press in the engine that owns it.
+fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
+   let context = press_context(place);
+   if wasm::press(contribution, context.message.as_deref()) {
+      return Vec::new();
+   }
+   callback(|engine| {
+      ui_press(engine, contribution, &context);
+   })
 }
 
 fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
@@ -314,6 +393,12 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
       .map(|known| known.target);
    if target.is_some_and(Target::decorates) {
       return decorate(contribution, place);
+   }
+   // A wasm tab's page arrives later, when its plugin shows a tree.
+   if let Place::User(Some(user)) = &place
+      && wasm::tab_opened(contribution, user)
+   {
+      return Vec::new();
    }
    // A message action's `visible` decides on the message, so it gets the
    // same context as the press.
@@ -334,8 +419,17 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
          message:         None,
       }
    };
-   let outcome = phoenix_runtime::engine()
-      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context));
+   let owned = match &place {
+      _ if target == Some(Target::Action) => {
+         wasm::visible(contribution, context.message.as_deref())
+      },
+      Place::Message(id) | Place::User(Some(id)) => wasm::render(contribution, id),
+      _ => None,
+   };
+   let outcome = owned.or_else(|| {
+      phoenix_runtime::engine()
+         .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context))
+   });
    outcome.map_or_else(Vec::new, |outcome| {
       patches().evaluated(contribution, place, outcome)
    })
@@ -350,7 +444,7 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
          Place::User(user) => user.clone(),
          Place::Message(message) => message_author(message),
          Place::Channel(channel) => dm_recipient(channel),
-         Place::Screen => None,
+         Place::MessageNear { .. } | Place::Screen => None,
       };
       let mut state = patches();
       if state.users.len() >= RESULTS_CAP {
@@ -362,6 +456,9 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
    let Some(user) = user else {
       return patches().evaluated(contribution, place, Outcome::Text(None));
    };
+   if let Some(outcome) = wasm::render(contribution, &user) {
+      return patches().evaluated(contribution, place, outcome);
+   }
    let context = UiContext {
       user_id: Some(user),
       ..UiContext::default()
@@ -387,15 +484,33 @@ fn cached<T: for<'de> Deserialize<'de>>(table: &str, key: String) -> Option<T> {
 /// The author of `message` in Phoenix's cache.
 fn message_author(message: &str) -> Option<String> {
    #[derive(Deserialize)]
-   struct Author {
-      id: Snowflake,
-   }
-   #[derive(Deserialize)]
    struct Message {
       author: Author,
    }
    cached::<Message>("messages", format!("%:{message:0>20}"))
       .map(|message| message.author.id.into())
+}
+
+#[derive(Deserialize)]
+struct Author {
+   id: Snowflake,
+}
+
+/// Whether cached `message` has no text and follows `previous` by the same
+/// author, which is when Phoenix's row for it shows no message id. A row count
+/// that disagrees with the cache then finds no message instead of a wrong one.
+fn grouped_without_text(message: &str, previous: &str) -> bool {
+   #[derive(Deserialize)]
+   struct Message {
+      author:  Author,
+      #[serde(default)]
+      content: String,
+   }
+   let parse = |json| serde_json::from_str::<Message>(json).ok();
+   let (Some(message), Some(previous)) = (parse(message), parse(previous)) else {
+      return false;
+   };
+   message.content.is_empty() && String::from(message.author.id) == String::from(previous.author.id)
 }
 
 /// The one recipient of DM `channel` in Phoenix's cache, kept under the empty
@@ -420,6 +535,10 @@ fn view_event(
    frame: Option<Vec<u8>>,
 ) -> Vec<Op> {
    let context = message_id.map(|id| press_context(&Place::Message(id.to_owned())));
+   let message = context.as_ref().and_then(|context| context.message.as_deref());
+   if message.is_some_and(|message| double_tap::tapped(node, event, payload, message)) {
+      return Vec::new();
+   }
    let consumed = phoenix_runtime::engine().is_some_and(|engine| {
       view::view_event(
          &engine,
@@ -493,7 +612,43 @@ pub fn press_context(place: &Place) -> UiContext {
       (channel, text("v").map(str::to_owned))
    };
 
+   // The list keeps no id on some rows; keys sort like ids, all padded to 20.
+   let near = |anchor: &str, offset: i32| {
+      let found = rows("SELECT k FROM messages WHERE k LIKE ? LIMIT 1", &[format!(
+         "%:{anchor:0>20}"
+      )])?;
+      let anchor = found.first("k")?.text()?;
+      let channel = anchor.split(':').next()?;
+      let (compare, order) = if offset > 0 {
+         (">", "ASC")
+      } else {
+         ("<", "DESC")
+      };
+      let skip = offset.unsigned_abs().checked_sub(1)?;
+      let sql = format!(
+         "SELECT k, CAST(v AS TEXT) AS v FROM messages WHERE k {compare} ? AND k LIKE ? ORDER BY \
+          k {order} LIMIT 1 OFFSET {skip}"
+      );
+      let target = rows(&sql, &[anchor.to_owned(), format!("{channel}:%")])?;
+      let key = target.first("k")?.text()?;
+      let previous = rows(
+         "SELECT CAST(v AS TEXT) AS v FROM messages WHERE k < ? AND k LIKE ? ORDER BY k DESC \
+          LIMIT 1",
+         &[key.to_owned(), format!("{channel}:%")],
+      )?;
+      if !grouped_without_text(target.first("v")?.text()?, previous.first("v")?.text()?) {
+         return None;
+      }
+      Some(key.rsplit(':').next()?.trim_start_matches('0').to_owned())
+   };
+
    let mut context = UiContext::default();
+   if let Place::MessageNear { anchor, offset } = place
+      && let Some(id) = near(anchor, *offset)
+   {
+      (context.channel_id, context.message) = message(&id);
+      context.message_id = Some(id);
+   }
    if let Place::Message(id) = place {
       (context.channel_id, context.message) = message(id);
       context.message_id = Some(id.clone());

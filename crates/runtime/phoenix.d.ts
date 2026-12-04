@@ -917,7 +917,8 @@ declare namespace Phoenix {
     /// Intercepts outgoing gateway frames for numeric opcode `op` (desktop only).
     /// Receives the frame's `d` payload; return a replacement payload, `false` to
     /// drop the frame, or nothing to pass the (possibly mutated) payload on.
-    /// Identify (2) and Resume (6) carry credentials and cannot be hooked.
+    /// Identify (2) and Resume (6) carry credentials and cannot be hooked. Other opcodes need
+    /// `hooks`.
     onSend<Op extends keyof GatewaySendPayloads>(
       op: Op,
       handler: (payload: GatewaySendPayloads[Op]) => GatewaySendPayloads[Op] | false | void
@@ -976,12 +977,20 @@ declare namespace Phoenix {
       })
     /// Text shown masked, and replaced with `[redacted]` in the plugin's log lines.
     | (SpecBase & { type: "secret"; default?: string; onChange?(value: string): void })
-    /// One of a fixed list, shown as rows with a checkmark. Defaults to the first option.
+    /// One of a fixed list, shown as rows with a checkmark. Defaults to the first option. The
+    /// plugin may assign the setting another option to move the checkmark, which skips `onChange`.
     | (SpecBase & {
         type: "select";
         options: readonly { value: string; label?: string }[];
         default?: string;
         onChange?(value: string): void;
+      })
+    /// Any number of options from a fixed list, read in the order they're listed. Defaults to none.
+    | (SpecBase & {
+        type: "multiselect";
+        options: readonly { value: string; label?: string }[];
+        default?: readonly string[];
+        onChange?(value: string[]): void;
       })
     | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
     | (SpecBase & { type: "button"; onPress(): void });
@@ -991,6 +1000,8 @@ declare namespace Phoenix {
     ? boolean
     : S extends { type: "select"; options: readonly { value: infer V }[] }
       ? V
+      : S extends { type: "multiselect"; options: readonly { value: infer V }[] }
+      ? V[]
       : S extends { type: "text" | "secret" }
       ? string
       : S extends { type: "number" }
@@ -998,7 +1009,9 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" } ? never : K]: SettingValue<S[K]>;
+  } & {
+    -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
   };
 
   interface Settings {
@@ -1009,6 +1022,7 @@ declare namespace Phoenix {
   }
 
   interface Api {
+    /// Holds every hook point with `gateway`, and none without.
     readonly gateway: Gateway;
     /// Observes a hook point after the client handled it.
     on<P>(sig: Sig<P>, listener: (payload: P) => void): void;
@@ -1019,26 +1033,126 @@ declare namespace Phoenix {
     /// Like `dispatch`, for use outside a gateway hook. The payload reaches the client's handler
     /// just before the next gateway event it handles, usually well under a second later.
     enqueue<P>(sig: Sig<P>, payload: Partial<P>): void;
+    /// Present with `messages`.
     readonly messages: Messages;
+    /// The raw view tree methods are present with `hooks`. Icon URLs must point at Discord's CDN
+    /// without `http`.
     readonly ui: Ui;
+    readonly platform: Platform;
     readonly commands: Commands;
     readonly log: Log;
     readonly storage: Storage;
     readonly settings: Settings;
     /// Read-only SQL over Phoenix's own cache (`files/store/<account>/cache.sqlite`), at most
-    /// 10000 rows. Arguments bind to `?` as text.
+    /// 10000 rows. Arguments bind to `?` as text. Present with `gateway`.
     readonly stores: Stores;
     /// Runs when the plugin is turned off, reloaded or removed. Hooks and settings go away on their
     /// own, anything else the plugin started is its to undo here.
     onUnload(cleanup: () => void): void;
+    /// Reaches any host with `http`, and throws without it.
     fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
+    /// Resolves after `ms` milliseconds, at most an hour. QuickJS has no `setTimeout`.
+    sleep(ms: number): Promise<void>;
     /// Discord's API through the app's own HTTP client, with the app's session headers. Paths are
     /// relative to the API base, like `/users/@me`. Rejects until the app has made a request of its
-    /// own.
+    /// own. Requests, `me`, `authorize` and interceptors need `discord`.
     readonly discord: Discord;
-    /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`).
+    /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`). Present with `hooks`.
     readonly bridge: Bridge;
+    /// `.theme.css` themes on Desktop Phoenix.
+    readonly themes?: Themes;
+    /// Spotify behaviors to turn off, on Desktop Phoenix.
+    readonly spotify?: Spotify;
+    /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+    readonly fonts?: Fonts;
   }
+
+  /// Each method is absent when this build's code for it was not found. The change applies while
+  /// any plugin holds it, until the returned function runs.
+  interface Spotify {
+    /// Spotify keeps playing after 30 seconds of talking in voice, instead of pausing.
+    keepPlayingInVoice?(): Remover;
+    /// The Spotify activity stays in your presence while you are idle. Discord's setting for
+    /// showing Spotify still applies.
+    keepActivityWhenIdle?(): Remover;
+  }
+
+  /// Installed font family names, like `"Pretendard"`. An empty or missing one keeps Discord's.
+  /// A family the system doesn't have falls back to its UI font. Unloading the plugin that set
+  /// them brings back Discord's.
+  interface Fonts {
+    /// Whether this Discord build's text system could be hooked.
+    supported(): boolean;
+    /// Installed families by their English name, sorted.
+    list(): string[];
+    /// `main` replaces gg sans and ABC Ginto, `mono` replaces gg sans mono (code blocks).
+    set(fonts: { main?: string; mono?: string }): void;
+    clear(): void;
+  }
+
+  interface InstalledTheme {
+    id: string;
+    name: string;
+    description?: string;
+    authors: string[];
+    active: boolean;
+  }
+
+  /// A theme sets `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--bg-elevated`,
+  /// `--accent-color`, `--text-normal`, `--text-muted`, `--ui-border-color`, and `--radius-scale`
+  /// in a `.theme.css` or `.theme.json` file. Unloading the plugin that applied one brings back
+  /// Discord's colors.
+  interface Themes {
+    /// Whether this Discord build's renderer could be themed.
+    supported(): boolean;
+    /// The `*.theme.css` files in the themes folder, by file name.
+    list(): InstalledTheme[];
+    /// Applies a theme from `list()` and keeps it after a restart until `clear()`, `setCss()`, or
+    /// unloading the plugin.
+    apply(id: string): void;
+    /// Applies stylesheet text, such as a bundled preset. Returns whether it themes anything.
+    setCss(css: string): boolean;
+    /// Reloads the active theme file applied by this plugin from disk.
+    reload(): boolean;
+    /// Returns the persisted quick-CSS overlay from `themes.json`.
+    quickCss(): string;
+    clear(): void;
+    openThemesDir(): void;
+  }
+
+  /// What `plugins/<name>/manifest.ts` exports as default. `web/tools/bundle-plugins.ts` writes it
+  /// as the `// @` lines that open the bundle, which the runtime and the site read without running
+  /// the plugin. A plugin installed from elsewhere can carry those lines by hand.
+  interface Manifest {
+    description: string;
+    version: string;
+    author: string;
+    /// Runs on any listed host. Omit to run everywhere. CPU suffixes describe the client process.
+    platform?: PluginPlatform | readonly PluginPlatform[];
+    /// Stays off until the user turns it on.
+    enabled?: false;
+    /// Shown on the site before the user installs it.
+    warning?: string;
+    /// Ships only in dev builds, never on the site or in its updates.
+    unlisted?: true;
+    /// The oldest Sunbird the plugin runs on, in the loader's dotted form like
+    /// `2026.11.27`. Updates needing a newer loader wait, and such a copy fails
+    /// to load, until Phoenix Unlock updates.
+    minSunbird?: string;
+    permissions?: Permission[];
+  }
+
+  /// What the plugin's `phoenix` object reaches. Anything left out is missing or refused.
+  /// - `gateway` every hook point and `stores`.
+  /// - `discord` any `phoenix.discord` request or interceptor, made as the user.
+  /// - `http` `fetch` to any host, and images and links Discord draws from any host.
+  /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
+  /// - `hooks` `bridge`, the raw view tree and `gateway.onSend`, plus everything above.
+  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks";
+
+  type Platform = "android" | "ios" | "windows" | "linux" | "macos";
+  type PluginPlatform = "mobile" | "desktop" | Platform
+    | `${Platform}-${"x86" | "arm" | "i686" | "x86_64" | "armv7" | "arm64" | "aarch64"}`;
 
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
@@ -1107,10 +1221,13 @@ declare namespace Phoenix {
     authorize(options: AuthorizeOptions): Promise<string>;
     /// Intercepts outgoing Discord API calls matching `filter` (evaluated in Rust so non-matching
     /// calls never enter JS). Return `false` to drop the request, `{ body }` to replace its body,
-    /// or nothing to pass it through unchanged.
+    /// or nothing to pass it through unchanged. Dropping a message send or edit marks it failed.
+    /// On desktop the result may be a Promise: the request waits for it (without holding a
+    /// thread) up to 60s and is dropped after that, and the client's later messages queue behind
+    /// it. Mobile sends the request on unchanged while a Promise is pending.
     onRequest(
       filter: RequestFilter,
-      handler: (req: InterceptedRequest) => RequestHookResult
+      handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>
     ): Remover;
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
@@ -1122,6 +1239,12 @@ declare namespace Phoenix {
     ): Remover;
     /// The signed-in user from the app's cache, or null before the first login has synced.
     me(): Promise<CurrentUser | null>;
+    /// Runs one of the client's own named commands with `args`, against its live stores, and
+    /// resolves to the command's result: `command("list_guilds")`, `command("get_pending_reply",
+    /// { channel_id })`. Names and argument names are libdiscord's (`"hello"` lists them). Desktop
+    /// only; elsewhere, and for commands that wait on the network, it rejects with why. Many
+    /// commands act as the account (send, delete, ban), so treat it like `post`.
+    command<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
     request(path: string, init?: FetchInit): Promise<FetchResponse>;
     get(path: string, init?: FetchInit): Promise<FetchResponse>;
     delete(path: string, init?: FetchInit): Promise<FetchResponse>;
@@ -1169,6 +1292,12 @@ declare namespace Phoenix {
     /// Reactions and the rest keep the lock, and nothing else about Nitro changes. Desktop has no
     /// picker presses to report: the handler is never called there, only the unlock applies.
     onEmojiPick(handler: (emojiId: string, ctx: UiContext) => string | void): Remover;
+    /// Runs when a sticker is pressed in the picker under the message box, with its id. Return
+    /// `true` to take the press, so Phoenix neither sends the sticker nor shows a Nitro ad, or
+    /// nothing to leave it to Phoenix. Desktop also runs it for stickers sent from autocomplete,
+    /// and while a handler exists, a sticker needing Nitro that no handler takes goes to Discord,
+    /// which refuses it.
+    onStickerPick(handler: (stickerId: string, ctx: UiContext) => boolean | void): Remover;
   }
 
   /// `channelId` is the open channel, `reply` posts a local message there.
@@ -1247,12 +1376,13 @@ declare namespace Phoenix {
 
   /// An SVG icon: its shape is filled with `color` (32-bit ARGB), whatever fills the source has.
   /// Android and iOS draw no SVG and show the image at `uri` (PNG, WebP or a `data:` URI) as it is,
-  /// so it carries its own color there.
-  interface RenderedIcon {
-    svg: string;
-    color?: number;
-    uri?: string;
-  }
+  /// so it carries its own color there. `frames` (up to 60) animates it in place of `svg`, each shown
+  /// for `frameMs` (default 100) in a loop: Desktop Phoenix plays them in channel decorations and
+  /// shows whichever frame is due when it draws one elsewhere.
+  type RenderedIcon = { color?: number; uri?: string } & (
+    | { svg: string }
+    | { frames: string[]; frameMs?: number }
+  );
 
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
@@ -1316,6 +1446,34 @@ declare namespace Phoenix {
     /// Buttons side by side.
     | { type: "buttons"; buttons: ProfileAction[] };
 
+  interface UserPanel {
+    /// A URL drawn as a small square before the title and subtitle, like a song's cover art.
+    /// A web image needs `http`, and one the plugin may not draw is left out.
+    image?: string;
+    /// One line each unless broken with `\n`; text past the panel's width is cut, so wrap
+    /// long text yourself.
+    title: string;
+    subtitle?: string;
+    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end`
+    /// under its ends, like a song's elapsed and total time.
+    progress?: { value: number; start?: string; end?: string };
+    buttons?: UserPanelButton[];
+  }
+
+  interface UserPanelButton {
+    label: string;
+    /// SVG source, drawn in Discord's icon color in place of `label`.
+    icon?: string;
+    /// Draws the icon in the theme's accent color, like a toggle that is on.
+    active?: boolean;
+    onPress(): void;
+  }
+
+  interface UserPanelHandle {
+    (): void;
+    update(panel: UserPanel | null): void;
+  }
+
   /// A drawable in Phoenix's resources, like `res://ic_mana_puzzle_piece_plus`.
   type Icon = string;
 
@@ -1360,24 +1518,40 @@ declare namespace Phoenix {
   interface NotifyOptions {
     title: string;
     body?: string;
-    /// A `res://` drawable URI (defaults to `res://ic_mana_puzzle_piece_plus`).
+    /// A `res://` drawable URI (defaults to `res://ic_mana_puzzle_piece_plus`). Not drawn on
+    /// desktop.
     icon?: Icon;
-    /// 32-bit ARGB color for the leading icon badge (defaults to Discord Blurple).
+    /// 32-bit ARGB color for the leading icon badge, a dot on desktop (defaults to Discord
+    /// Blurple).
     accent?: number;
     /// Auto-dismiss after this many milliseconds (defaults to 5000; pass 0 to stay until dismissed).
     durationMs?: number;
-    /// Runs when the notification banner is tapped.
+    /// Runs when the notification banner is tapped, or on desktop when its Open button is pressed.
     onPress?(): void;
+    /// An `https` picture on the banner's left, like an avatar or a server icon, from a host the
+    /// plugin may load images from (Discord's CDN, or any with `http`). Desktop only.
+    image?: string;
+    /// The picture's shape, `"circle"` by default; `"square"` rounds its corners.
+    imageShape?: "circle" | "square";
   }
 
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
-    /// In the chat header, left of search.
+    /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
+    /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
+    /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
-    /// In the message box, left of the emoji button.
+    /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
+    /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
+    /// `label` instead.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
+    /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
+    /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
+    /// elsewhere it does nothing.
+    addAccountButton(options: ButtonOptions): ButtonRemover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {
@@ -1392,13 +1566,39 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: { userId: string }): Rendered;
     }): Remover;
+    /// Text or icons before a channel's name in the channel list, drawn on Desktop Phoenix on
+    /// Windows and doing nothing elsewhere. It runs once per channel, and the result is kept
+    /// until `update(channelId)`.
+    addChannelDecoration?(options: {
+      priority?: number;
+      /// `"start"` (the default) draws before the name, `"end"` at the row's right end.
+      side?: "start" | "end";
+      render(ctx: { channelId: string }): Rendered;
+    }): Remover;
     /// Icons right after the author's name in message headers. Absent on runtimes from before it.
-    /// Only `icons` are drawn. Like `addMemberDecoration`, it runs once per author and the result
-    /// is kept until `update(userId)`.
+    /// Only `icons` are drawn, except on Desktop Phoenix for Windows and x86-64 Linux, which draw
+    /// `text` in `color` for a result without icons. Like `addMemberDecoration`, it runs once per
+    /// author and the result is kept until `update(userId)`.
     addMessageHeaderDecoration?(options: {
       priority?: number;
       render(ctx: { userId: string }): Rendered;
     }): Remover;
+    /// A row at the bottom of a server's tooltip in the server list, each piece side by side:
+    /// colored text, a little larger and bolder than the tooltip's own, or icons. Desktop only,
+    /// and absent on runtimes from before it. It runs once per server, off Discord's UI thread,
+    /// and what it returns is kept until `update(guildId)`. Return nothing to add no row.
+    addServerTooltip?(options: {
+      priority?: number;
+      render(ctx: { guildId: string }): Rendered | Rendered[];
+    }): Remover & {
+      /// Whether this server's tooltip is the latest one opened. Checked after a delay, it tells a
+      /// server the pointer stopped on from one it swept past (not from one it then left).
+      isLatest?(guildId: string): boolean;
+    };
+    /// A button under Home in the server list, labeled `label`. Desktop only, absent on runtimes
+    /// from before it, and a no-op where the server list could not be hooked. `update` changes the
+    /// label (only `label` is read).
+    addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
     /// A row in the message long-press menu, above Delete. The menu closes on press.
     addMessageAction(options: {
       label: string;
@@ -1406,7 +1606,11 @@ declare namespace Phoenix {
       danger?: boolean;
       priority?: number;
       visible?(ctx: MessageContext): boolean | Promise<boolean>;
-      onPress(ctx: MessageContext): void;
+      /// Required unless `children` is given.
+      onPress?(ctx: MessageContext): void;
+      /// Makes the row a submenu of these. Desktop shows a native submenu, or the rows inline on a
+      /// build without one to copy; phones ignore it for now and need `onPress`.
+      children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MessageContext): void }[];
     }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {
@@ -1445,13 +1649,46 @@ declare namespace Phoenix {
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
-    /// function to restore it. Desktop only knows `"composer.gift"`.
+    /// function to restore it. Desktop only knows `"composer.gift"` and `"dm.call"`,
+    /// which there takes the DM header's video call button with it.
     hide(accessibilityId: string): Remover;
     /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
-    /// tab and their share of the Home button's count) or message requests (the DM list's
-    /// Message Requests row) until the returned function runs. The requests themselves stay
-    /// listed. Desktop only.
+    /// tab, the Friends page's Pending tab and their share of the Home button's count) or message
+    /// requests (the DM list's Message Requests row and their share of the Home button's count)
+    /// until the returned function runs. The requests themselves stay listed. Desktop only.
     hideCount?(count: "friendRequests" | "messageRequests"): Remover;
+    /// Turns off Desktop Phoenix's solo DM call disconnect after 3 minutes (`"dmCall"`) or the
+    /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop
+    /// only.
+    disableCallIdle?(timer: "dmCall" | "guildAfk"): Remover;
+    /// Lets avatars opened in the media viewer be copied and saved, with the viewer's menu and
+    /// buttons, the way attachments are, until the returned function runs. It applies to the
+    /// avatars opened from then on. Desktop only, absent on runtimes from before it, and a no-op
+    /// where the viewer could not be hooked.
+    unlockAvatarViewer?(): Remover;
+    /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
+    /// returned function runs. A no-op on mobile and where the checks could not be hooked.
+    unlockStreamQuality?(): Remover;
+    /// Collapses the channel sidebar to the server rail until the returned function runs, the
+    /// way Discord's member list toggle hides members. The width the user dragged it to comes
+    /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
+    collapseChannels?(): Remover;
+    /// Keeps the current channel open after forwarding a message to one channel or user, the
+    /// way forwarding to several does, until the returned function runs. Discord shows its
+    /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a
+    /// recognized forward dialog.
+    stayAfterForward?(): Remover;
+    /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
+    /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
+    /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS
+    /// match the key by its place on a US QWERTY keyboard, whatever the layout.
+    addShortcut?(options: {
+      key: string;
+      ctrl?: boolean;
+      shift?: boolean;
+      alt?: boolean;
+      run(): void;
+    }): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.
@@ -1486,17 +1723,55 @@ declare namespace Phoenix {
     /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
     /// function that unmounts and deletes all created nodes.
     mount(parentId: number | "root", node: MountNode, options?: MountOptions): Remover;
-    /// Shows a native Discord in-app notification banner at the top of the screen. Returns a
-    /// function that dismisses it early.
+    /// Shows a native Discord in-app notification banner at the top of the screen, or in the
+    /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
+    /// once and the others after one is closed. Returns a function that dismisses it early.
     notify(options: NotifyOptions): () => void;
     /// Suppresses haptic feedback across the app (host `Haptics` calls and view haptic props on
     /// mobile; no-op on desktop). Absent on runtimes from before it. Call the returned function
     /// to re-enable haptics.
     disableHaptics?(): Remover;
+    /// Open Android's file picker and save a TTF or OTF for this plugin. Resolves false on cancel.
+    importFont?(): Promise<boolean>;
+    /// Puts the imported font or Android's own face in place of Discord's UI font (gg sans), or
+    /// leaves Discord's with "discord". Text drawn from then on uses it; text already on screen
+    /// changes once Discord restarts, so a switch back to "discord" applies only then. The import
+    /// stays saved, so "imported" can be picked again later. Resolves true once applied.
+    setDefaultFont?(selection: "discord" | "system" | "imported"): Promise<boolean>;
+    /// Relaunches Discord (Android only), and throws if it could not.
+    restart?(): void;
+    /// A panel above the account row at the foot of the channel list: `title` over `subtitle`,
+    /// then `buttons` spread across its width. Draw it anew with `update`, or pass `null` to
+    /// hide it until the next `update`. Only Desktop Phoenix draws it; elsewhere it does
+    /// nothing.
+    addUserPanel(panel: UserPanel): UserPanelHandle;
+    /// Draws `before` above and `after` below a view Discord renders, found on each build by its
+    /// Rust type: a full path like `discord_desktop::ui::user_panel_view::PanelView`, or its last
+    /// segments when they name one type (`user_panel_view::PanelView`). `hidden` keeps the view
+    /// from drawing. The rows go first and last inside the view's own root when that is a div,
+    /// which keeps its place; a view of fixed size can clip them. Throws when the name matches no
+    /// view, or several. Desktop Phoenix on x86-64 only.
+    patchView?(name: string, patch: ViewPatch): ViewPatchHandle;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
-    /// A short message at the bottom of the screen, or in a banner at the top on iOS.
+    /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
+    /// anything else. Links off Discord need `http`. Desktop only for now.
+    openUrl?(url: string): void;
+    /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
+    /// in the bottom right corner on desktop.
     toast(text: string): void;
+  }
+
+  interface ViewPatch {
+    before?: Rendered;
+    after?: Rendered;
+    hidden?: boolean;
+  }
+
+  /// Removes the patch; `update` draws it anew.
+  interface ViewPatchHandle {
+    (): void;
+    update(patch: ViewPatch): void;
   }
 
   interface CommandInfo {
@@ -1506,7 +1781,8 @@ declare namespace Phoenix {
   }
 
   /// Slash commands typed in the message box. Matching ones are listed first in Discord's `/`
-  /// suggestions, and picking one fills in `/name `.
+  /// suggestions, and picking one fills in `/name `. Desktop lists them as a Sunbird app's
+  /// commands with one `args` option.
   interface Commands {
     /// `execute` runs when `/name args` is sent. Return text to send that instead, or nothing
     /// (or a promise) to send nothing.

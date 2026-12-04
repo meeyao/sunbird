@@ -1,21 +1,15 @@
 //! x86-64 disassembly, and on Windows and Linux live entry hooks that report a
 //! call's argument registers, for the debug tools.
 
-#[cfg(any(windows, target_os = "linux"))]
-use std::ffi::c_void;
+#[cfg(any(x86_desktop, windows))] use std::ffi::c_void;
 use std::ops::Range;
+#[cfg(x86_desktop)] use std::sync::atomic::AtomicPtr;
 
 pub use iced_x86::Register;
-#[cfg(any(windows, target_os = "linux"))]
-use iced_x86::{
-   BlockEncoder,
-   BlockEncoderOptions,
-   FlowControl,
-   InstructionBlock,
-};
 use iced_x86::{
    Decoder,
    DecoderOptions,
+   FlowControl,
    Formatter as _,
    Instruction,
    IntelFormatter,
@@ -23,11 +17,10 @@ use iced_x86::{
 
 use crate::image::Image;
 #[cfg(windows)] use crate::image::win32;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(x86_desktop)]
 use crate::{
    Error,
    image::{
-      ABSOLUTE_JUMP_LEN,
       absolute_jump,
       alloc_exec,
    },
@@ -48,22 +41,93 @@ const fn addr(value: u64) -> usize {
    value as usize
 }
 
-/// Whether `code` at `ip` is whole instructions that run the same from
-/// anywhere: no RIP-relative operand and no branch.
-#[must_use]
-pub fn relocatable(code: &[u8], ip: usize) -> bool {
-   let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
+/// The bytes of a `jmp [rip]` and its target, the longest jump sunhook writes
+/// over a function's opening.
+pub const ENTRY_JUMP_LEN: usize = 14;
+
+/// The whole instructions opening `func` that an absolute entry jump covers.
+///
+/// sunhook runs them relocated, and only from the top, so a function that ends
+/// within them or branches into them past their first byte is refused.
+pub fn displaced(image: &Image<'_>, func: usize) -> Result<Vec<Instruction>, String> {
+   let end = match image.function_bounds(func) {
+      Some((start, _)) if start != func => {
+         return Err(format!("{func:#x} is inside the function at {start:#x}"));
+      },
+      Some((_, end)) => end,
+      None => leaf_end(image, func).ok_or("no unwind data bounds the function")?,
+   };
+   let code = image
+      .read(func, end - func)
+      .ok_or("the function is unmapped")?;
+   let mut decoder = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE);
+   let mut displaced = Vec::new();
+   let mut covered = 0;
+   while covered < ENTRY_JUMP_LEN {
+      if !decoder.can_decode() {
+         return Err("the function is shorter than the 14-byte jump".to_owned());
+      }
+      let instruction = decoder.decode();
+      if instruction.is_invalid() {
+         return Err("the opening does not decode".to_owned());
+      }
+      covered += instruction.len();
+      let ends = matches!(
+         instruction.flow_control(),
+         FlowControl::Return
+            | FlowControl::UnconditionalBranch
+            | FlowControl::IndirectBranch
+            | FlowControl::Interrupt
+      );
+      if ends && covered < ENTRY_JUMP_LEN {
+         return Err("the function ends within the 14-byte jump".to_owned());
+      }
+      displaced.push(instruction);
+   }
+
+   let opening = func + 1..func + covered;
+   let mut decoder = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE);
    let mut instruction = Instruction::default();
    while decoder.can_decode() {
       decoder.decode_out(&mut instruction);
-      if instruction.is_invalid()
-         || instruction.is_ip_rel_memory_operand()
-         || instruction.flow_control() != iced_x86::FlowControl::Next
-      {
-         return false;
+      let branches = matches!(
+         instruction.flow_control(),
+         FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch | FlowControl::Call
+      );
+      if branches && opening.contains(&addr(instruction.near_branch_target())) {
+         return Err(format!("{:#x} branches into the opening", instruction.ip()));
       }
    }
-   true
+   Ok(displaced)
+}
+
+/// Where a leaf at `func` ends: the first return or jump past every forward
+/// branch before it, within a page. Windows packs leaves with no padding.
+fn leaf_end(image: &Image<'_>, func: usize) -> Option<usize> {
+   const MOST: usize = 0x1000;
+   let code = image.read(func, MOST)?;
+   let mut decoder = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE);
+   let mut instruction = Instruction::default();
+   let mut reach = func;
+   while decoder.can_decode() {
+      decoder.decode_out(&mut instruction);
+      if instruction.is_invalid() {
+         return None;
+      }
+      let next = addr(instruction.next_ip());
+      let target = addr(instruction.near_branch_target());
+      if (next..func + MOST).contains(&target) {
+         reach = reach.max(target);
+      }
+      let ends = matches!(
+         instruction.flow_control(),
+         FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+      );
+      if ends && next > reach {
+         return Some(next);
+      }
+   }
+   None
 }
 
 /// Up to `count` instructions decoded from `code`, which starts at `ip`. Stops
@@ -108,14 +172,6 @@ pub enum Abi {
    SysV,
 }
 
-/// Where an integer argument sits at the `call`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-   Reg(Register),
-   /// `[rsp + offset]`.
-   Stack(u64),
-}
-
 impl Abi {
    #[must_use]
    pub const fn of(image: &Image<'_>) -> Self {
@@ -157,21 +213,6 @@ impl Abi {
          "Win64 passes four integer arguments in registers"
       );
       self.arg_regs()[index]
-   }
-
-   /// Where the `index`th integer argument sits at the `call`. Win64 keeps a
-   /// 32-byte shadow space below the stacked ones.
-   #[must_use]
-   pub const fn arg_slot(self, index: usize) -> Slot {
-      let regs = self.arg_regs();
-      if index < regs.len() {
-         return Slot::Reg(regs[index]);
-      }
-      let shadow = match self {
-         Self::Win64 => 0x20,
-         Self::SysV => 0,
-      };
-      Slot::Stack(shadow + 8 * (index - regs.len()) as u64)
    }
 
    /// The registers a call may clobber.
@@ -626,182 +667,6 @@ pub fn sret_stores(abi: Abi, code: &[u8], ip: usize) -> Vec<(usize, usize)> {
    stores
 }
 
-/// One `DebugStruct::field(name, &self.field)` call in a derived `Debug::fmt`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DebugField {
-   /// Address and length of the field name literal.
-   pub name:     usize,
-   pub name_len: usize,
-   /// Offset of the field in `self`.
-   pub offset:   usize,
-   /// The `&dyn Debug` vtable passed for the field, whose slot 3 is its `fmt`.
-   pub vtable:   Option<usize>,
-}
-
-/// The fields a derived `Debug::fmt` prints, in code order.
-///
-/// Each field is a call `field(builder, name, len, &self.field, vtable)` with
-/// its arguments in `abi`'s slots: a `lea` of the name, a constant length,
-/// `lea [self + off]` (or `self` after `add self, off`) and a `lea` of the
-/// vtable. `self` is the register the first argument is first copied into.
-/// Cold blocks are decoded linearly too, so fields printed out of line count.
-#[must_use]
-#[expect(clippy::too_many_lines, reason = "one match arm per instruction shape")]
-pub fn debug_fields(abi: Abi, code: &[u8], ip: usize) -> Vec<DebugField> {
-   use std::collections::HashMap;
-
-   use iced_x86::{
-      Code,
-      Mnemonic,
-      OpKind,
-   };
-
-   #[derive(Clone, Copy)]
-   enum Value {
-      Rip(usize),
-      Field(usize),
-      Imm(u64),
-   }
-
-   let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
-   let mut constants = Constants::default();
-   let mut this = None;
-   let mut added = 0usize;
-   let mut regs: HashMap<Register, Value> = HashMap::new();
-   let mut stack: HashMap<u64, Value> = HashMap::new();
-   let mut fields = Vec::new();
-   while decoder.can_decode() {
-      let ins = decoder.decode();
-      if ins.is_invalid() {
-         continue;
-      }
-      let constant = constants.loaded(&ins);
-      let dst = (ins.op_count() > 0 && ins.op0_kind() == OpKind::Register)
-         .then(|| ins.op0_register().full_register());
-      let to_this = dst.is_some() && dst == this;
-      let self_lea = ins.mnemonic() == Mnemonic::Lea
-         && Some(ins.memory_base()) == this
-         && ins.memory_index() == Register::None;
-      // Any other write to `self`'s register means it no longer holds `self`.
-      // The epilogue's `pop` is the exception: cold blocks decoded after the
-      // `ret` are reached from the body and still have `self` there.
-      if to_this
-         && !matches!(
-            ins.mnemonic(),
-            Mnemonic::Add | Mnemonic::Inc | Mnemonic::Pop
-         )
-         && !self_lea
-      {
-         this = None;
-         added = 0;
-      }
-      match (ins.mnemonic(), dst) {
-         (Mnemonic::Mov, Some(_))
-            if this.is_none()
-               && matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-               && ins.op1_kind() == OpKind::Register
-               && ins.op1_register() == abi.arg(0) =>
-         {
-            this = dst;
-         },
-         (Mnemonic::Lea, Some(dst)) => {
-            let value = if ins.is_ip_rel_memory_operand() {
-               Some(Value::Rip(addr(ins.ip_rel_memory_address())))
-            } else if self_lea {
-               added
-                  .checked_add(addr(ins.memory_displacement64()))
-                  .map(Value::Field)
-            } else {
-               None
-            };
-            match value {
-               Some(Value::Field(offset)) if to_this => added = offset,
-               Some(value) => {
-                  regs.insert(dst, value);
-               },
-               None => {
-                  regs.remove(&dst);
-               },
-            }
-         },
-         (Mnemonic::Add, Some(_)) if to_this => {
-            // A register, a negative or an overflowing step loses track of
-            // `self`.
-            if let Some(sum) = ins
-               .try_immediate(1)
-               .ok()
-               .and_then(|step| i64::try_from(step).ok())
-               .and_then(|step| usize::try_from(step).ok())
-               .and_then(|step| added.checked_add(step))
-            {
-               added = sum;
-            } else {
-               this = None;
-               added = 0;
-            }
-         },
-         (Mnemonic::Inc, Some(_)) if to_this => added = added.saturating_add(1),
-         (Mnemonic::Mov | Mnemonic::Pop, Some(dst)) => {
-            let value = match constant {
-               Some(value) => Some(Value::Imm(value)),
-               None if ins.op_count() < 2 || ins.op1_kind() != OpKind::Register => None,
-               None if Some(ins.op1_register().full_register()) == this => {
-                  Some(Value::Field(added))
-               },
-               None => regs.get(&ins.op1_register().full_register()).copied(),
-            };
-            match value {
-               Some(value) => regs.insert(dst, value),
-               None => regs.remove(&dst),
-            };
-         },
-         (Mnemonic::Mov, None)
-            if ins.op0_kind() == OpKind::Memory
-               && ins.memory_base() == Register::RSP
-               && ins.memory_index() == Register::None
-               && ins.op1_kind() == OpKind::Register =>
-         {
-            match regs.get(&ins.op1_register().full_register()) {
-               Some(&value) => stack.insert(ins.memory_displacement64(), value),
-               None => stack.remove(&ins.memory_displacement64()),
-            };
-         },
-         (Mnemonic::Call, _) => {
-            let arg = |index: usize| {
-               match abi.arg_slot(index) {
-                  Slot::Reg(register) => regs.get(&register),
-                  Slot::Stack(offset) => stack.get(&offset),
-               }
-            };
-            if let (Some(Value::Rip(name)), Some(Value::Imm(len)), Some(Value::Field(offset))) =
-               (arg(1), arg(2), arg(3))
-               && (1..64).contains(len)
-            {
-               fields.push(DebugField {
-                  name:     *name,
-                  name_len: addr(*len),
-                  offset:   *offset,
-                  vtable:   match arg(4) {
-                     Some(Value::Rip(at)) => Some(*at),
-                     _ => None,
-                  },
-               });
-            }
-            // `self` lives in a callee-saved register, so it survives the call.
-            regs.clear();
-            stack.clear();
-         },
-         (Mnemonic::Jmp | Mnemonic::Ret, _) => {
-            regs.clear();
-            stack.clear();
-            added = 0;
-         },
-         _ => {},
-      }
-   }
-   fields
-}
-
 /// `(offset, value)` of each `mov byte [..], imm8` into the struct a call
 /// just returned through its hidden return pointer.
 ///
@@ -995,7 +860,7 @@ pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
       iov_len:  len,
    };
    let remote = libc::iovec {
-      iov_base: addr as *mut c_void,
+      iov_base: addr as *mut std::ffi::c_void,
       iov_len:  len,
    };
    // SAFETY: `buffer` holds `len` writable bytes, and process_vm_readv checks
@@ -1008,8 +873,44 @@ pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
    Some(buffer)
 }
 
+/// Copies `len` bytes of this process's memory at `addr`, or the readable
+/// start of them. Unmapped memory gives `None` instead of a fault.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
+   unsafe extern "C" {
+      static mach_task_self_: u32;
+      fn mach_vm_read_overwrite(
+         task: u32,
+         address: u64,
+         size: u64,
+         data: u64,
+         out_size: *mut u64,
+      ) -> i32;
+   }
+
+   let mut buffer = vec![0u8; len];
+   let mut read = 0u64;
+   // SAFETY: `buffer` holds `len` writable bytes, and the kernel checks the
+   // source range instead of faulting.
+   let status = unsafe {
+      mach_vm_read_overwrite(
+         mach_task_self_,
+         addr as u64,
+         len as u64,
+         buffer.as_mut_ptr() as u64,
+         &raw mut read,
+      )
+   };
+   let read = usize::try_from(read)
+      .ok()
+      .filter(|&read| status == 0 && read > 0)?;
+   buffer.truncate(read);
+   Some(buffer)
+}
+
 /// The registers at a hooked function's entry, as the stub saved them.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[repr(C)]
 pub struct Regs {
    pub r9:  u64,
@@ -1020,7 +921,7 @@ pub struct Regs {
    pub ret: u64,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 impl Regs {
    /// The first four integer arguments, `rcx`, `rdx`, `r8` and `r9`.
    #[must_use]
@@ -1031,7 +932,7 @@ impl Regs {
 
 /// The registers at a hooked function's entry, as the stub saved them. `rax`
 /// carries the vector register count into variadic functions.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 #[repr(C)]
 pub struct Regs {
    pub r9:  u64,
@@ -1045,7 +946,7 @@ pub struct Regs {
    pub ret: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 impl Regs {
    /// The first four integer arguments, `rdi`, `rsi`, `rdx` and `rcx`.
    #[must_use]
@@ -1056,188 +957,53 @@ impl Regs {
 
 /// Called on every entry of an observed function, on the caller's thread,
 /// with the context passed to [`observe`]. It must not unwind.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(x86_desktop)]
 pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
 
-/// A function [`observe`] redirects through its stub.
-#[cfg(any(windows, target_os = "linux"))]
-pub struct Observed {
-   addr:     usize,
-   original: [u8; ABSOLUTE_JUMP_LEN],
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-const STUB_PAGE: usize = 0x1000;
-#[cfg(any(windows, target_os = "linux"))]
-const TRAMPOLINE_AT: usize = 0x100;
-
-#[cfg(any(windows, target_os = "linux"))]
-impl Observed {
-   #[must_use]
-   pub const fn addr(&self) -> usize {
-      self.addr
-   }
-
-   /// Puts the function's first bytes back. The stub and trampoline stay
-   /// allocated, since a thread may still run them.
-   ///
-   /// # Safety
-   ///
-   /// As for [`observe`].
-   pub unsafe fn remove(&self, image: &Image<'static>) -> Result<(), Error> {
-      // SAFETY: forwarded from the caller.
-      unsafe { hot_patch(image, self.addr, &self.original) }
-   }
-}
-
 /// Makes every call to the function at `addr` run `observer(ctx, regs)` first,
-/// then the function unchanged.
-///
-/// The displaced prologue is decoded and relocated, so unlike
-/// [`Image::hook_entry`] it needs no known pattern. The entry is patched while
-/// other threads run: one that reaches it meanwhile spins on a `jmp $` until
-/// the jump is whole.
+/// then the function unchanged, through a sunhook entry hook.
 ///
 /// # Safety
 ///
-/// `addr` starts a function of `image` that nothing branches back into within
-/// its first 14 bytes, and no thread is paused inside those bytes.
-#[cfg(any(windows, target_os = "linux"))]
+/// `addr` starts a function.
+#[cfg(x86_desktop)]
 pub unsafe fn observe(
    image: &Image<'static>,
    addr: usize,
    observer: Observer,
    ctx: usize,
-) -> Result<Observed, Error> {
-   let refuse = |message: &str| {
+) -> Result<crate::Observed, Error> {
+   const JMP_RIP: usize = 6;
+
+   let mut code = stub(observer, ctx);
+   // The stub ends in `jmp [rip]` on an aligned word that sunhook fills with
+   // the original's entry before the function jumps to the stub.
+   while !(code.len() + JMP_RIP).is_multiple_of(8) {
+      code.push(0x90);
+   }
+   code.extend(absolute_jump(0));
+   let page = alloc_exec(0, code.len()).ok_or_else(|| {
       Error::Attach {
          backend: "observe",
          target:  addr,
-         message: message.to_owned(),
+         message: "no memory for the stub".to_owned(),
       }
-   };
-   if addr % 8 == 7 {
-      return Err(refuse(
-         "the entry ends an 8-byte word, so it cannot be parked atomically",
-      ));
-   }
-   if let Some((start, end)) = image.function_bounds(addr) {
-      if start != addr {
-         return Err(refuse("not a function start"));
-      }
-      if end - addr < ABSOLUTE_JUMP_LEN {
-         return Err(refuse("the function is shorter than the 14-byte jump"));
-      }
-   }
-   let code = image.read(addr, 32).ok_or(Error::Unmapped { addr })?;
-   let original: [u8; ABSOLUTE_JUMP_LEN] = code[..ABSOLUTE_JUMP_LEN]
-      .try_into()
-      .map_err(|_| Error::Unmapped { addr })?;
-   let mut decoder = Decoder::with_ip(64, code, addr as u64, DecoderOptions::NONE);
-   let mut displaced = Vec::new();
-   let mut covered = 0;
-   while covered < ABSOLUTE_JUMP_LEN {
-      let instruction = decoder.decode();
-      if instruction.is_invalid() {
-         return Err(refuse("the prologue does not decode"));
-      }
-      covered += instruction.len();
-      let ends = matches!(
-         instruction.flow_control(),
-         FlowControl::Return
-            | FlowControl::UnconditionalBranch
-            | FlowControl::IndirectBranch
-            | FlowControl::Interrupt
-      );
-      if ends && covered < ABSOLUTE_JUMP_LEN {
-         return Err(refuse("the function ends within the 14-byte jump"));
-      }
-      displaced.push(instruction);
-   }
-
-   let page = alloc_near(addr).ok_or_else(|| refuse("no free memory within 1.75 GiB"))?;
-   let trampoline = page + TRAMPOLINE_AT;
-   let mut relocated = BlockEncoder::encode(
-      64,
-      InstructionBlock::new(&displaced, trampoline as u64),
-      BlockEncoderOptions::NONE,
-   )
-   .map_err(|err| refuse(&format!("relocating the prologue: {err}")))?
-   .code_buffer;
-   relocated.extend(absolute_jump(addr + covered));
-   let stub = stub(observer, ctx, trampoline);
-   debug_assert!(stub.len() <= TRAMPOLINE_AT && relocated.len() <= STUB_PAGE - TRAMPOLINE_AT);
-   // SAFETY: a fresh page of `STUB_PAGE` bytes, filled before the entry
-   // jumps to it.
-   unsafe {
-      std::ptr::copy_nonoverlapping(stub.as_ptr(), page as *mut u8, stub.len());
-      std::ptr::copy_nonoverlapping(relocated.as_ptr(), trampoline as *mut u8, relocated.len());
-   }
-   // SAFETY: forwarded from the caller.
-   unsafe { hot_patch(image, addr, &absolute_jump(page)) }?;
-   Ok(Observed { addr, original })
-}
-
-/// Writes 14 bytes at a function entry other threads may be calling: first a
-/// `jmp $` that parks them, then the tail, then the head.
-#[cfg(any(windows, target_os = "linux"))]
-unsafe fn hot_patch(
-   image: &Image<'static>,
-   addr: usize,
-   bytes: &[u8; ABSOLUTE_JUMP_LEN],
-) -> Result<(), Error> {
-   // SAFETY: `addr % 8 != 7`, so each two-byte write is one atomic word swap,
-   // and the tail is only reached through the head.
-   unsafe {
-      image.write_code(addr, &[0xEB, 0xFE])?;
-      image.write_code(addr + 2, &bytes[2..])?;
-      image.write_code(addr, &bytes[..2])
-   }
-}
-
-/// A fresh executable page within reach of RIP-relative operands at `addr`.
-/// The kernel takes the address as a hint, so a page it put elsewhere goes
-/// back.
-#[cfg(target_os = "linux")]
-fn alloc_near(addr: usize) -> Option<usize> {
-   const STEP: usize = 0x1_0000;
-   const REACH: usize = 0x7000_0000;
-   let home = addr & !(STEP - 1);
-   (1..REACH / STEP)
-      .flat_map(|step| [home.checked_sub(step * STEP), home.checked_add(step * STEP)])
-      .flatten()
-      .find_map(|candidate| {
-         let got = alloc_exec(candidate, STUB_PAGE)?;
-         if got.abs_diff(addr) < REACH {
-            return Some(got);
-         }
-         // SAFETY: the fresh mapping nothing else uses.
-         unsafe { libc::munmap(got as *mut c_void, STUB_PAGE) };
-         None
-      })
-}
-
-/// A fresh executable page within reach of RIP-relative operands at `addr`.
-#[cfg(windows)]
-fn alloc_near(addr: usize) -> Option<usize> {
-   const GRANULARITY: usize = 0x1_0000;
-   const REACH: usize = 0x7000_0000;
-   let home = addr & !(GRANULARITY - 1);
-   (1..REACH / GRANULARITY)
-      .flat_map(|step| {
-         [
-            home.checked_sub(step * GRANULARITY),
-            home.checked_add(step * GRANULARITY),
-         ]
-      })
-      .flatten()
-      .find_map(|candidate| alloc_exec(candidate, STUB_PAGE))
+   })?;
+   // SAFETY: a fresh page of at least `code.len()` writable bytes.
+   unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+   // SAFETY: the aligned word ending the stub, in a page that stays mapped.
+   let slot = unsafe { &*((page + code.len() - 8) as *const AtomicPtr<c_void>) };
+   let (target, stub) = image.hook_targets(addr, page)?;
+   // SAFETY: forwarded from the caller, and the stub keeps the function's
+   // arguments.
+   let hook = unsafe { crate::Inline::attach_into(target, stub, slot) }?;
+   Ok(crate::Observed { addr, hook })
 }
 
 /// Saves the argument registers and `rax`, calls `observer(ctx, &regs)` on a
-/// 16-byte aligned stack, restores them and jumps to `trampoline`.
-#[cfg(target_os = "linux")]
-fn stub(observer: Observer, ctx: usize, trampoline: usize) -> Vec<u8> {
+/// 16-byte aligned stack and restores them.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
    // push rax, rdi, rsi, rdx, rcx, r8, r9; sub rsp, 0x80
    let mut code = vec![
       0x50, 0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
@@ -1260,15 +1026,13 @@ fn stub(observer: Observer, ctx: usize, trampoline: usize) -> Vec<u8> {
    code.extend([
       0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F, 0x58,
    ]);
-   code.extend(absolute_jump(trampoline));
    code
 }
 
 /// Saves the argument registers, calls `observer(ctx, &regs)` on a 16-byte
-/// aligned stack with its shadow space, restores them and jumps to
-/// `trampoline`.
-#[cfg(windows)]
-fn stub(observer: Observer, ctx: usize, trampoline: usize) -> Vec<u8> {
+/// aligned stack with its shadow space and restores them.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
    let mut code = vec![
       0x51, 0x52, 0x41, 0x50, 0x41, 0x51, // push rcx, rdx, r8, r9
       0x48, 0x83, 0xEC, 0x68, // sub rsp, 0x68
@@ -1291,7 +1055,6 @@ fn stub(observer: Observer, ctx: usize, trampoline: usize) -> Vec<u8> {
       0x48, 0x83, 0xC4, 0x68, // add rsp, 0x68
       0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, // pop r9, r8, rdx, rcx
    ]);
-   code.extend(absolute_jump(trampoline));
    code
 }
 
@@ -1407,41 +1170,17 @@ mod tests {
       assert_eq!(used.dispatches, [0x60]);
    }
 
-   #[test]
-   fn debug_fields_follow_sysv_argument_registers() {
-      // The head of `<StyleRefinement as Debug>::fmt` in the Linux build: the
-      // name in `rsi`, its length in `edx`, the field in `rcx` and the vtable
-      // in `r8`.
-      let code = [
-         0x55, 0x53, 0x48, 0x83, 0xEC, 0x18, 0x48, 0x89, 0xFB, 0x48, 0x8D, 0x15, 0x84, 0x1C, 0x56,
-         0xF0, 0x48, 0x8D, 0x7C, 0x24, 0x08, 0xB9, 0x0F, 0x00, 0x00, 0x00, 0xFF, 0x15, 0xA8, 0x02,
-         0x95, 0x04, 0x80, 0xBB, 0x77, 0x02, 0x00, 0x00, 0xFF, 0x40, 0x0F, 0x95, 0xC5, 0x74, 0x25,
-         0x48, 0x8D, 0x8B, 0x77, 0x02, 0x00, 0x00, 0x48, 0x8D, 0x35, 0x8D, 0x0C, 0x3F, 0xEF, 0x4C,
-         0x8D, 0x05, 0x06, 0x51, 0x5C, 0x04, 0x48, 0x8D, 0x7C, 0x24, 0x08, 0xBA, 0x07, 0x00, 0x00,
-         0x00, 0xFF, 0x15, 0x6E, 0xAD, 0x9E, 0x04,
-      ];
-      assert_eq!(debug_fields(Abi::SysV, &code, 0x1546_E250), [DebugField {
-         name:     0x485_EF18,
-         name_len: 7,
-         offset:   0x277,
-         vtable:   Some(0x19A3_3398),
-      }]);
-      assert_eq!(debug_fields(Abi::Win64, &code, 0x1546_E250), []);
-   }
-
    #[cfg(windows)]
    extern "C" fn ignore(_: usize, _: &Regs) {}
 
    #[cfg(windows)]
    #[test]
    fn stub_decodes_as_written() {
-      let stub = stub(ignore, 7, 0x1000);
-      // The jump's 8-byte target is data.
-      let code = &stub[..stub.len() - 8];
-      let text = disasm(code, 0, 64)
-         .into_iter()
-         .map(|line| line.text)
-         .collect::<Vec<_>>();
+      // `observe` adds the `jmp [rip]` slot and its padding, so this is the
+      // stub's own bytes and every one of them has to decode.
+      let stub = stub(ignore, 7);
+      let lines = disasm(&stub, 0, 64);
+      let text = lines.iter().map(|line| line.text.clone()).collect::<Vec<_>>();
       assert_eq!(text[..6], [
          "push rcx",
          "push rdx",
@@ -1453,24 +1192,15 @@ mod tests {
       assert!(text.contains(&"lea rdx,[rsp+68h]".to_owned()));
       assert!(text.contains(&"mov rcx,7".to_owned()));
       assert!(text.contains(&"call rax".to_owned()));
-      assert_eq!(text[text.len() - 6..text.len() - 1], [
+      // Win64 hands the observer its shadow space, so `rsp` comes back before
+      // the argument registers do.
+      assert_eq!(text[text.len() - 5..], [
          "add rsp,68h",
          "pop r9",
          "pop r8",
          "pop rdx",
          "pop rcx"
       ]);
-      assert!(
-         text
-            .last()
-            .is_some_and(|last| last.starts_with("jmp qword ptr"))
-      );
-      assert_eq!(
-         code.len(),
-         disasm(code, 0, 64)
-            .iter()
-            .map(|line| line.len)
-            .sum::<usize>()
-      );
+      assert_eq!(stub.len(), lines.iter().map(|line| line.len).sum::<usize>());
    }
 }

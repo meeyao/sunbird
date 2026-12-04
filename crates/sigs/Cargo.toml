@@ -14,6 +14,10 @@ flub         = { workspace = true }
 memchr       = { workspace = true }
 object       = { optional = true, workspace = true }
 phoenix-hook = { workspace = true }
+serde        = { workspace = true }
+
+[target.'cfg(any(target_arch = "x86_64", target_os = "macos", all(any(target_os = "linux", windows), target_arch = "aarch64")))'.dependencies]
+iced-x86 = { workspace = true }
 
 [lints]
 workspace = true

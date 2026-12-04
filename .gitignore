@@ -1,6 +1,7 @@
 *
 
 !.cade
+!.coderabbit.yaml
 !.editorconfig
 !.gitattributes
 !.gitignore
@@ -14,14 +15,20 @@
 !flake.nix
 
 !.github/
+!.github/ISSUE_TEMPLATE/
+!.github/ISSUE_TEMPLATE/*.md
+!.github/pull_request_template.md
 !.github/workflows/
 !.github/workflows/*.yml
 !.github/dependabot.yml
+!.github/assets/
+!.github/assets/*.svg
 
 !crates/
 !crates/*/
 !crates/*/Cargo.toml
 !crates/*/build.rs
+!crates/platform.rs
 !crates/loader/winres.rs
 !crates/*/src/
 !crates/*/src/**/
@@ -42,6 +49,9 @@
 !docs/desktop-theming.md
 !docs/sunbird-system24.json
 
+!wit/
+!wit/*.wit
+
 !frida/
 !frida/*.js
 !frida/*.mjs
@@ -54,8 +64,15 @@
 
 !plugins/
 !plugins/*/
+!plugins/.cargo/config.toml
+!plugins/rust-toolchain.toml
+!plugins/Cargo.lock
+!plugins/Cargo.toml
+!plugins/*/Cargo.toml
+!plugins/*/manifest.ts
 !plugins/*/src/
 !plugins/*/src/**/
+!plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
 !plugins/tsconfig.json
 
@@ -66,6 +83,7 @@
 !scripts/*.sh
 
 !web/
+!web/discord.json
 !web/tools/
 !web/tools/*.ts
 !web/plugins/

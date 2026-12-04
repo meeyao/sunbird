@@ -1,30 +1,29 @@
 //! `libphoenix.so` / `phoenix.dll`, injected through `DT_NEEDED` on Android,
-//! as a dylib on iOS, or loaded into Desktop Phoenix on Windows, through
-//! `LD_PRELOAD` on Linux and through `DYLD_INSERT_LIBRARIES` on macOS.
+//! as a dylib on iOS, or loaded into Desktop Phoenix on Windows and, through
+//! `LD_PRELOAD` on Linux and `DYLD_INSERT_LIBRARIES` on macOS.
 //!
 //! On Unix the constructor runs once the host library is mapped and relocated.
-//! Desktop hooks Discord synchronously, from `DllMain` or the constructor, then
-//! starts on a thread so startup never runs under the OS loader lock. Plugins
-//! come from the bundle stored beside this library (when present) plus
-//! `$PHOENIX_HOME/plugins`.
+//! Desktop hooks Discord synchronously, from an APC queued by `DllMain` or the
+//! constructor, then starts on a thread so startup never runs under the OS
+//! loader lock. Plugins come from the bundle stored beside this library (when
+//! present) plus `$PHOENIX_HOME/plugins`.
 
-#[cfg(any(test, not(target_os = "macos")))]
-use std::path::PathBuf;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")] mod faults;
+
 use std::{
    env,
    panic::{
       self,
       AssertUnwindSafe,
    },
+   path::PathBuf,
 };
 
-use phoenix_runtime::console::Tee;
-#[cfg(not(target_os = "macos"))]
 use phoenix_runtime::{
    Error,
    Plugin,
    Started,
+   console::Tee,
 };
 
 #[cfg(unix)]
@@ -51,20 +50,46 @@ pub unsafe extern "system" fn DllMain(
    #[link(name = "kernel32")]
    unsafe extern "system" {
       fn DisableThreadLibraryCalls(module: *mut std::ffi::c_void) -> i32;
+      fn GetCurrentThread() -> *mut std::ffi::c_void;
+      fn QueueUserAPC(
+         function: unsafe extern "system" fn(usize),
+         thread: *mut std::ffi::c_void,
+         data: usize,
+      ) -> u32;
+   }
+
+   // Indexing joins threads, which block on the loader lock DllMain holds
+   // until it returns. The injector loads this library from an APC on
+   // Discord's suspended main thread, so an APC queued here runs right after
+   // LoadLibraryW returns, still before Discord's entry point.
+   unsafe extern "system" fn hook(_: usize) {
+      desktop();
    }
 
    if reason == DLL_PROCESS_ATTACH {
       // SAFETY: `module` is the HINSTANCE handed to DllMain.
       unsafe { DisableThreadLibraryCalls(module) };
-      desktop();
+      // SAFETY: `hook` lives as long as the process (this library is never
+      // unloaded), and the pseudo handle names the calling thread.
+      if unsafe { QueueUserAPC(hook, GetCurrentThread(), 0) } == 0 {
+         logging();
+         log::error!(
+            "phoenix could not queue its hooks: {}",
+            std::io::Error::last_os_error()
+         );
+      }
    }
    1
 }
 
 #[cfg(unix)]
 extern "C" fn init() {
-   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+   #[cfg(target_os = "linux")]
    if linux::claim() {
+      desktop();
+   }
+   #[cfg(target_os = "macos")]
+   if macos::claim() {
       desktop();
    }
    #[cfg(target_os = "ios")]
@@ -72,16 +97,7 @@ extern "C" fn init() {
       logging();
       ios::start_with_phoenix();
    }
-   #[cfg(target_os = "macos")]
-   {
-      logging();
-      macos::open_access_gate();
-   }
-   #[cfg(not(any(
-      target_os = "ios",
-      target_os = "macos",
-      all(target_os = "linux", target_arch = "x86_64")
-   )))]
+   #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
    {
       logging();
       run();
@@ -91,19 +107,29 @@ extern "C" fn init() {
 /// Hooks Discord before its own code runs, since Desktop Phoenix settles on
 /// the access gate and reads its HTTP vtables in its first frames, then starts
 /// phoenix on a thread.
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn desktop() {
    logging();
+   #[cfg(windows)]
+   windows::name_timezone();
+   #[cfg(target_os = "linux")]
+   linux::name_timezone();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
-      match phoenix_runtime_desktop::open_gate_only() {
-         Ok(()) => log::info!("SUNBIRD_GATE_ONLY: only the access gate is open"),
-         Err(err) => log::error!("phoenix could not open the access gate: {err}"),
+      let gate_only = || phoenix_runtime_desktop::open_gate_only(&home());
+      match panic::catch_unwind(AssertUnwindSafe(gate_only)) {
+         Ok(Ok(())) => log::info!("SUNBIRD_GATE_ONLY: only the access gate is open"),
+         Ok(Err(err)) => log::error!("phoenix could not open the access gate: {err}"),
+         Err(_) => log::error!("phoenix panicked while opening the access gate"),
       }
       return;
    }
    let started = std::time::Instant::now();
-   if let Err(err) = phoenix_runtime_desktop::prepare(home()) {
-      log::error!("phoenix could not hook Discord: {err}");
+   match panic::catch_unwind(AssertUnwindSafe(|| {
+      phoenix_runtime_desktop::prepare(&home())
+   })) {
+      Ok(Ok(())) => {},
+      Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
+      Err(_) => log::error!("phoenix panicked while hooking Discord"),
    }
    log::info!("hooked Discord in {:?}", started.elapsed());
    let _ = std::thread::Builder::new()
@@ -111,7 +137,6 @@ fn desktop() {
       .spawn(run);
 }
 
-#[cfg(not(target_os = "macos"))]
 fn run() {
    // Unwinding out of a constructor aborts the host, so a bug here costs
    // plugins, not the app.
@@ -136,7 +161,7 @@ fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    phoenix_runtime_mobile::start(home, bundled)
 }
 
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    phoenix_runtime_desktop::start(home, bundled)
 }
@@ -146,13 +171,12 @@ fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    target_os = "ios",
    target_os = "macos",
    windows,
-   all(target_os = "linux", target_arch = "x86_64")
+   target_os = "linux"
 )))]
 fn start(_home: PathBuf, _bundled: Vec<Plugin>) -> Result<Started, Error> {
    Err(Error::NoTarget)
 }
 
-#[cfg(not(target_os = "macos"))]
 fn home() -> PathBuf {
    if let Some(home) = env::var_os("PHOENIX_HOME") {
       return PathBuf::from(home);
@@ -182,7 +206,25 @@ fn home() -> PathBuf {
       );
       data.join("sunbird")
    }
-   #[cfg(all(unix, not(any(target_os = "ios", target_os = "linux"))))]
+   #[cfg(target_os = "macos")]
+   {
+      // Sits directly under macOS Phoenix's data directory, which holds
+      // `app.lock`, `modules/` and `store/<account>/cache.sqlite`, so its
+      // parent is the `store` root.
+      let data = env::var_os("LIBDISCORD_DATA_DIR").map_or_else(
+         || {
+            env::var_os("HOME")
+               .map_or_else(env::temp_dir, PathBuf::from)
+               .join("Library/Application Support/libdiscord")
+         },
+         PathBuf::from,
+      );
+      data.join("sunbird")
+   }
+   #[cfg(all(
+      unix,
+      not(any(target_os = "ios", target_os = "macos", target_os = "linux"))
+   ))]
    {
       // /proc/self/cmdline starts with the package name, plus `:process` for
       // secondary processes.
@@ -202,12 +244,13 @@ fn home() -> PathBuf {
    {
       // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
       // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
+      let base = env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map_or_else(env::temp_dir, PathBuf::from);
       base.join("DiscordPhoenix").join("sunbird")
    }
 }
 
-#[cfg(not(target_os = "macos"))]
 #[cfg_attr(
    not(unix),
    allow(
@@ -232,7 +275,7 @@ fn bundled() -> Vec<Plugin> {
    }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 mod unix {
    use std::{
       collections::BTreeMap,
@@ -251,9 +294,19 @@ mod unix {
       path::Path,
    };
 
+   use base64::{
+      Engine,
+      prelude::BASE64_STANDARD,
+   };
    use misstep::ResultExt;
-   use phoenix_runtime::Plugin;
-   use phoenix_sigs::PLUGIN_BUNDLE;
+   use phoenix_runtime::{
+      Code,
+      Plugin,
+   };
+   use phoenix_sigs::{
+      PLUGIN_BUNDLE,
+      WASM_SUFFIX,
+   };
    use zip::{
       ZipArchive,
       result::ZipError,
@@ -306,15 +359,89 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
-      Ok(plugins
+      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      plugins
          .into_iter()
-         .map(|(name, source)| Plugin { name, source })
-         .collect())
+         .map(|(key, text)| {
+            Ok(match key.strip_suffix(WASM_SUFFIX) {
+               Some(name) => {
+                  Plugin {
+                     name: name.to_owned(),
+                     code: Code::Wasm(BASE64_STANDARD.decode(text).context(key)?),
+                  }
+               },
+               None => {
+                  Plugin {
+                     name: key,
+                     code: Code::Js(text),
+                  }
+               },
+            })
+         })
+         .collect()
    }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(windows)]
+mod windows {
+   use std::env;
+
+   /// `DYNAMIC_TIME_ZONE_INFORMATION`.
+   #[repr(C)]
+   struct ZoneInfo {
+      bias:          i32,
+      standard_name: [u16; 32],
+      standard_date: [u16; 8],
+      standard_bias: i32,
+      daylight_name: [u16; 32],
+      daylight_date: [u16; 8],
+      daylight_bias: i32,
+      key_name:      [u16; 128],
+      dst_disabled:  u8,
+   }
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetDynamicTimeZoneInformation(info: *mut ZoneInfo) -> u32;
+   }
+
+   /// Zones Windows' ICU has no IANA name for on 26100, so Discord's clock
+   /// falls back to UTC.
+   const UNNAMED: &[(&str, &str)] = &[
+      ("Alberta Standard Time", "America/Edmonton"),
+      ("British Columbia Standard Time", "America/Vancouver"),
+      ("Kamchatka Standard Time", "Asia/Kamchatka"),
+      ("Manitoba Standard Time", "America/Winnipeg"),
+      ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+   ];
+
+   /// Sets `TZ`, which Discord's clock reads first, for an [`UNNAMED`] zone.
+   pub fn name_timezone() {
+      const INVALID: u32 = u32::MAX;
+      if env::var_os("TZ").is_some() {
+         return;
+      }
+      let mut info = std::mem::MaybeUninit::<ZoneInfo>::zeroed();
+      // SAFETY: `info` is a writable `DYNAMIC_TIME_ZONE_INFORMATION`.
+      if unsafe { GetDynamicTimeZoneInformation(info.as_mut_ptr()) } == INVALID {
+         log::warn!("timezone: {}", std::io::Error::last_os_error());
+         return;
+      }
+      // SAFETY: zeroed is a valid `ZoneInfo`, and the call succeeded.
+      let key = unsafe { info.assume_init() }.key_name;
+      let len = key.iter().position(|&unit| unit == 0).unwrap_or(key.len());
+      let key = String::from_utf16_lossy(&key[..len]);
+      let Some(&(_, name)) = UNNAMED.iter().find(|(windows, _)| *windows == key) else {
+         return;
+      };
+      // SAFETY: runs from the APC on Discord's main thread before its entry
+      // point, so nothing reads the environment concurrently.
+      unsafe { env::set_var("TZ", name) };
+      log::info!("timezone: {key} is {name}");
+   }
+}
+
+#[cfg(target_os = "linux")]
 mod linux {
    use std::{
       env,
@@ -323,20 +450,55 @@ mod linux {
       path::Path,
    };
 
-   /// The Linux client's executable. `AppRun` is a shell script, so the
-   /// preload reaches it and every process it starts.
-   const CLIENT: &str = "discord-phoenix";
-
    /// Whether this process is the client. If so, takes this library out of
    /// `LD_PRELOAD` so the client's children (`discord_media`, the CEF helper,
    /// `xdg-open`) never load it.
    pub fn claim() -> bool {
-      let client = std::fs::read_link("/proc/self/exe")
-         .is_ok_and(|exe| exe.file_name() == Some(OsStr::new(CLIENT)));
+      // `AppRun` is a shell script, so the preload reaches it and every
+      // process it starts.
+      let client = std::fs::read_link("/proc/self/exe").is_ok_and(|exe| {
+         phoenix_sigs::CLIENTS
+            .iter()
+            .any(|name| exe.file_name() == Some(OsStr::new(name)))
+      });
       if client && let Some(path) = super::unix::library_path() {
          unpreload(Path::new(OsStr::from_bytes(path.to_bytes())));
       }
       client
+   }
+
+   /// Sets `TZ` from `/etc/localtime`'s resolved path. Discord's clock names
+   /// the zone from the link's own target, which sandboxes like appimage-run
+   /// point at `/.host-etc/localtime`, so it fell back to UTC.
+   pub fn name_timezone() {
+      const LOCALTIME: &str = "/etc/localtime";
+      const ZONEINFO: &str = "zoneinfo/";
+      if env::var_os("TZ").is_some()
+         || std::fs::read_link(LOCALTIME)
+            .is_ok_and(|target| target.to_string_lossy().contains(ZONEINFO))
+      {
+         return;
+      }
+      let resolved = match std::fs::canonicalize(LOCALTIME) {
+         Ok(resolved) => resolved,
+         Err(err) => {
+            log::warn!("timezone: {LOCALTIME}: {err}");
+            return;
+         },
+      };
+      let resolved = resolved.to_string_lossy();
+      let Some(name) = resolved
+         .rfind(ZONEINFO)
+         .map(|at| &resolved[at + ZONEINFO.len()..])
+         .filter(|name| !name.is_empty())
+      else {
+         log::warn!("timezone: {LOCALTIME} resolves to {resolved}, which names no zone");
+         return;
+      };
+      // SAFETY: constructors run before `main`, while the loader is the only
+      // thread.
+      unsafe { env::set_var("TZ", name) };
+      log::info!("timezone: {name}");
    }
 
    fn unpreload(ours: &Path) {
@@ -358,6 +520,68 @@ mod linux {
             env::remove_var("LD_PRELOAD");
          } else {
             env::set_var("LD_PRELOAD", OsStr::from_bytes(&kept));
+         }
+      }
+   }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+   use std::{
+      env,
+      ffi::OsStr,
+      os::unix::ffi::OsStrExt,
+      path::Path,
+   };
+
+   /// Whether this process is the client, after its re-exec. If so, takes
+   /// this library out of `DYLD_INSERT_LIBRARIES` so the client's children
+   /// (the CEF helpers, `osascript`) never load it. dyld kills an arm64e
+   /// child that is handed this arm64 library when SIP is off.
+   pub fn claim() -> bool {
+      let client = env::current_exe().is_ok_and(|exe| {
+         // The Electron client's executable is also `Discord`, and its
+         // registry walk then fails.
+         phoenix_sigs::CLIENTS
+            .iter()
+            .any(|name| exe.file_name() == Some(OsStr::new(name)))
+            && exe
+               .parent()
+               .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+      });
+      // Discord re-execs itself unless its malloc settings are set, which
+      // replaces this image before its own code runs; the new one needs the
+      // library still inserted. Launch Services sets them, so nothing re-execs.
+      let last_image = env::var_os(phoenix_sigs::MACOS_REEXEC).is_some()
+         || env::var_os(phoenix_sigs::MACOS_MALLOC).is_some();
+      if !client || !last_image {
+         return false;
+      }
+      if let Some(path) = super::unix::library_path() {
+         uninsert(Path::new(OsStr::from_bytes(path.to_bytes())));
+      }
+      true
+   }
+
+   fn uninsert(ours: &Path) {
+      let Some(inserted) = env::var_os("DYLD_INSERT_LIBRARIES") else {
+         return;
+      };
+      let kept = inserted
+         .as_bytes()
+         .split(|&byte| byte == b':')
+         .filter(|entry| {
+            !entry.is_empty() && Path::new(OsStr::from_bytes(entry)).file_name() != ours.file_name()
+         })
+         .collect::<Vec<_>>()
+         .join(&b':');
+      // SAFETY: constructors run before `main`, while dyld is the only
+      // thread.
+      unsafe {
+         if kept.is_empty() {
+            env::remove_var("DYLD_INSERT_LIBRARIES");
+         } else {
+            env::set_var("DYLD_INSERT_LIBRARIES", OsStr::from_bytes(&kept));
          }
       }
    }
@@ -417,58 +641,9 @@ mod ios {
    }
 }
 
-/// Desktop Phoenix on macOS, where only the access gate opens: the Desktop
-/// plugin runtime's hooks decode x86-64, and the app is arm64 only.
-#[cfg(target_os = "macos")]
-mod macos {
-   use phoenix_runtime::Error;
-
-   /// `mov w0, #2; ret`
-   const NO_GATE: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
-
-   /// `mov w0, #0; ret`
-   const NOT_ENFORCED: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
-
-   /// Makes the `ClientAccessGate` read answer "no gate". Runs from the
-   /// constructor, since Desktop Phoenix settles on the gate in its first
-   /// frames.
-   pub fn open_access_gate() {
-      let image = match phoenix_runtime::target() {
-         Ok(image) => image,
-         // The CEF helpers inherit `DYLD_INSERT_LIBRARIES` and have no gate.
-         Err(Error::NoTarget) => return,
-         Err(err) => {
-            log::error!("phoenix could not find Discord: {err}");
-            return;
-         },
-      };
-      let access = match phoenix_sigs::macos::access_gate(&image) {
-         Ok(access) => access,
-         Err(err) => {
-            log::warn!("{err}, leaving it");
-            return;
-         },
-      };
-      // Located before `read` is rewritten, since it is found through it.
-      let enforced = phoenix_sigs::macos::access_enforced(&image, access);
-      // SAFETY: Discord's own code, written from the constructor before it
-      // runs.
-      match unsafe { image.write_code(access, &NO_GATE) } {
-         Ok(()) => log::info!("access gate: open, plugins do not run on macOS yet"),
-         Err(err) => log::error!("access gate: {err}"),
-      }
-      // `push_access` asks `enforced` itself and drops every message alert for
-      // a gated account, so notifications and their sounds need this too.
-      // SAFETY: as above.
-      match enforced.map(|enforced| unsafe { image.write_code(enforced, &NOT_ENFORCED) }) {
-         Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
-         Ok(Err(err)) => log::error!("access gate: {err}"),
-         Err(err) => log::warn!("{err}, message alerts stay off"),
-      }
-   }
-}
-
-#[cfg(target_os = "ios")]
+/// To the unified log, where `log stream --predicate 'process == "Discord"'`
+/// shows it, since a launched app's stderr goes nowhere.
+#[cfg(target_vendor = "apple")]
 fn logging() {
    struct Syslog;
 
@@ -511,9 +686,13 @@ fn logging() {
    if log::set_logger(Box::leak(Box::new(logger))).is_ok() {
       log::set_max_level(log::LevelFilter::Info);
    }
+   // The default hook writes to stderr, which Android discards, so a worker
+   // thread would die with no trace.
+   std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+   faults::install();
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_vendor = "apple")))]
 fn logging() {
    use std::io::Write as _;
 

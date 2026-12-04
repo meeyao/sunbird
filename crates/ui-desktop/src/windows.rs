@@ -1,14 +1,16 @@
 use std::{
    ffi::c_void,
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    ptr,
    sync::{
       Mutex,
+      MutexGuard,
       PoisonError,
       atomic::{
-         AtomicBool,
          AtomicU32,
-         AtomicUsize,
          Ordering,
       },
    },
@@ -16,6 +18,7 @@ use std::{
 };
 
 use crate::{
+   Autostart,
    DesktopHost,
    Error,
    TrayAction,
@@ -61,11 +64,21 @@ const TRAY_UID: u32 = 0x5342_5244; // "SBRD"
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 
-static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
-static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
-static TRAY_ICON: AtomicUsize = AtomicUsize::new(0);
+static TRAY: Mutex<Tray> = Mutex::new(Tray::Idle(Vec::new()));
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-static PENDING_BALLOONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Balloons wait in `Idle` and `Starting` until the icon is up. The handles
+/// are kept as addresses so the state is `Send`.
+enum Tray {
+   Idle(Vec<(String, String)>),
+   Starting(Vec<(String, String)>),
+   Ready { hwnd: usize, icon: usize },
+   Gone,
+}
+
+fn tray() -> MutexGuard<'static, Tray> {
+   TRAY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[repr(C)]
 struct WndClassExW {
@@ -173,6 +186,7 @@ unsafe extern "system" {
    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
    fn CreateIconIndirect(info: *mut IconInfo) -> *mut c_void;
+   fn CopyIcon(icon: *mut c_void) -> *mut c_void;
    fn DestroyIcon(icon: *mut c_void) -> i32;
    fn CreatePopupMenu() -> *mut c_void;
    fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, item: *const u16) -> i32;
@@ -190,6 +204,7 @@ unsafe extern "system" {
    fn GetCursorPos(pt: *mut Point) -> i32;
    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
    fn PostQuitMessage(code: i32);
+   fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -220,6 +235,13 @@ unsafe extern "system" {
    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
    fn GetCurrentProcessId() -> u32;
+   fn CreateEventW(
+      attributes: *const c_void,
+      manual_reset: i32,
+      initial_state: i32,
+      name: *const u16,
+   ) -> *mut c_void;
+   fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
 }
 
 #[link(name = "shell32")]
@@ -233,6 +255,12 @@ unsafe extern "system" {
       show_cmd: i32,
    ) -> isize;
    fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+   fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+   fn CoUninitialize();
 }
 
 #[repr(C)]
@@ -278,12 +306,19 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn fill_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
    dst.fill(0);
-   for (slot, unit) in dst
-      .iter_mut()
-      .take(N.saturating_sub(1))
-      .zip(text.encode_utf16())
-   {
-      *slot = unit;
+   let room = N.saturating_sub(1);
+   let mut len = 0;
+   for unit in text.encode_utf16() {
+      if len == room {
+         break;
+      }
+      dst[len] = unit;
+      len += 1;
+   }
+   // A cut between the halves of a surrogate pair leaves a lone high
+   // surrogate, which Win32 reads as a broken character. Drop it instead.
+   if len > 0 && (0xD800..0xDC00).contains(&dst[len - 1]) {
+      dst[len - 1] = 0;
    }
 }
 
@@ -291,6 +326,13 @@ fn os_err(context: &str) -> Error {
    Error::Platform {
       message: format!("{context}: {}", std::io::Error::last_os_error()),
    }
+}
+
+/// A copy of the shared `IDI_APPLICATION` icon, since the tray passes its
+/// icon to `DestroyIcon` and a shared icon must never reach it.
+unsafe fn fallback_icon() -> *mut c_void {
+   // SAFETY: `IDI_APPLICATION` is a system icon that lives for the process.
+   unsafe { CopyIcon(LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)) }
 }
 
 /// Builds a crisp 32×32 ARGB Sunbird amber emblem icon for the system tray.
@@ -326,7 +368,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
          0,
       );
       if color.is_null() || bits.is_null() {
-         return LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16);
+         return fallback_icon();
       }
       let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIZE * SIZE) as usize);
       for y in 0..SIZE {
@@ -363,11 +405,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
       if !mask.is_null() {
          DeleteObject(mask);
       }
-      if icon.is_null() {
-         LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)
-      } else {
-         icon
-      }
+      if icon.is_null() { fallback_icon() } else { icon }
    }
 }
 
@@ -412,8 +450,12 @@ unsafe fn add_tray_icon(hwnd: *mut c_void, icon: *mut c_void) -> bool {
 
 fn start_tray() {
    crate::webview::start_window_hook();
-   if TRAY_STARTED.swap(true, Ordering::AcqRel) {
-      return;
+   {
+      let mut state = tray();
+      let Tray::Idle(pending) = &mut *state else {
+         return;
+      };
+      *state = Tray::Starting(std::mem::take(pending));
    }
    let _ = thread::Builder::new()
       .name("sunbird-tray".to_owned())
@@ -470,27 +512,34 @@ fn run_tray_loop() {
             "tray: CreateWindowExW failed: {}",
             std::io::Error::last_os_error()
          );
+         *tray() = Tray::Gone;
          return;
       }
 
       let icon = create_sunbird_icon();
-      TRAY_ICON.store(icon as usize, Ordering::Release);
-
-      if !add_tray_icon(hwnd, icon) {
-         log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed");
+      if icon.is_null() {
+         log::warn!("tray: could not create or copy a system icon");
+         *tray() = Tray::Gone;
          DestroyWindow(hwnd);
-         DestroyIcon(icon);
-         TRAY_ICON.store(0, Ordering::Release);
          return;
       }
-      TRAY_HWND.store(hwnd as usize, Ordering::Release);
+      if !add_tray_icon(hwnd, icon) {
+         log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed");
+         *tray() = Tray::Gone;
+         DestroyWindow(hwnd);
+         DestroyIcon(icon);
+         return;
+      }
 
       // Flush any startup notifications queued before the tray HWND was ready.
-      let pending = std::mem::take(
-         &mut *PENDING_BALLOONS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-      );
+      let before = std::mem::replace(&mut *tray(), Tray::Ready {
+         hwnd: hwnd as usize,
+         icon: icon as usize,
+      });
+      let pending = match before {
+         Tray::Idle(pending) | Tray::Starting(pending) => pending,
+         Tray::Ready { .. } | Tray::Gone => Vec::new(),
+      };
       for (t, b) in pending {
          send_balloon(hwnd, icon, &t, &b);
       }
@@ -508,11 +557,10 @@ fn run_tray_loop() {
          DispatchMessageW(&raw const msg);
       }
 
-      TRAY_HWND.store(0, Ordering::Release);
+      *tray() = Tray::Gone;
       let mut del = empty_nid(hwnd);
       Shell_NotifyIconW(NIM_DELETE, &raw mut del);
       DestroyIcon(icon);
-      TRAY_ICON.store(0, Ordering::Release);
    }
 }
 
@@ -530,19 +578,19 @@ fn send_balloon(hwnd: *mut c_void, icon: *mut c_void, title: &str, body: &str) {
 }
 
 fn balloon(title: &str, body: &str) {
-   let raw = TRAY_HWND.load(Ordering::Acquire);
-   if raw == 0 {
-      let mut queue = PENDING_BALLOONS
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner);
-      if queue.len() < 8 {
-         queue.push((title.to_owned(), body.to_owned()));
-      }
-      drop(queue);
-      return;
-   }
-   let icon = TRAY_ICON.load(Ordering::Acquire) as *mut c_void;
-   send_balloon(raw as *mut c_void, icon, title, body);
+   let mut state = tray();
+   let (hwnd, icon) = match &mut *state {
+      Tray::Idle(pending) | Tray::Starting(pending) => {
+         if pending.len() < 8 {
+            pending.push((title.to_owned(), body.to_owned()));
+         }
+         return;
+      },
+      Tray::Ready { hwnd, icon } => (*hwnd, *icon),
+      Tray::Gone => return,
+   };
+   drop(state);
+   send_balloon(hwnd as *mut c_void, icon as *mut c_void, title, body);
 }
 
 fn run_menu_action(cmd: usize) {
@@ -565,11 +613,12 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> isize {
    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
    if taskbar_msg != 0 && msg == taskbar_msg {
-      let icon = TRAY_ICON.load(Ordering::Acquire) as *mut c_void;
-      if !icon.is_null() {
-         // SAFETY: re-registering tray icon after explorer.exe restart.
-         unsafe { add_tray_icon(hwnd, icon) };
-      }
+      let icon = match *tray() {
+         Tray::Ready { icon, .. } => icon as *mut c_void,
+         Tray::Idle(_) | Tray::Starting(_) | Tray::Gone => return 0,
+      };
+      // SAFETY: re-registering tray icon after explorer.exe restart.
+      unsafe { add_tray_icon(hwnd, icon) };
       return 0;
    }
 
@@ -587,7 +636,7 @@ unsafe extern "system" fn tray_wnd_proc(
                unsafe {
                   let menu = CreatePopupMenu();
                   if !menu.is_null() {
-                     let devtools_lbl = wide("Open DevTools\tCtrl+Shift+I");
+                     let devtools_lbl = wide("Open DevTools\tCtrl+Shift+C");
                      let reload_lbl = wide("Reload All Plugins");
                      let update_lbl = wide("Check for Updates");
                      let copy_lbl = wide("Copy DevTools URL");
@@ -685,7 +734,46 @@ fn copy(text: &str) -> Result<(), Error> {
    Ok(())
 }
 
+/// Opens `target` from a thread of its own. `ShellExecuteW` pumps window
+/// messages while it works, and from Discord's UI thread in the middle of an
+/// event (the `DevTools` shortcut, a link) that pump re-enters GPUI, which
+/// panics on the `App` it already borrowed and takes Discord down.
 fn open(target: &str) -> Result<(), Error> {
+   let target = target.to_owned();
+   std::thread::Builder::new()
+      .name("sunbird-open".to_owned())
+      .spawn(move || {
+         // The target is not logged: the DevTools URL carries the debug
+         // shell's token.
+         if let Err(err) = shell_open(&target) {
+            log::warn!("open: {err}");
+         }
+      })
+      .map(drop)
+      .map_err(|err| {
+         Error::Platform {
+            message: format!("open: {err}"),
+         }
+      })
+}
+
+/// `ShellExecuteW` with COM set up first, as it needs for the shell
+/// extensions it may hand `target` to.
+fn shell_open(target: &str) -> Result<(), Error> {
+   /// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`.
+   const COINIT: u32 = 0x2 | 0x4;
+   // SAFETY: initializes COM for this new thread only, and is undone below
+   // when it succeeded.
+   let com = unsafe { CoInitializeEx(ptr::null_mut(), COINIT) } >= 0;
+   let opened = shell_execute(target);
+   if com {
+      // SAFETY: pairs the successful `CoInitializeEx` above on this thread.
+      unsafe { CoUninitialize() };
+   }
+   opened
+}
+
+fn shell_execute(target: &str) -> Result<(), Error> {
    let op = wide("open");
    let target = wide(target);
    // SAFETY: NUL-terminated UTF-16 strings passed to ShellExecuteW.
@@ -756,9 +844,311 @@ fn pick_js_path() -> Option<PathBuf> {
    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
 }
 
+/// `MB_SETFOREGROUND | MB_TOPMOST`, so a box opened from a worker thread
+/// shows over Discord instead of behind it.
+const MB_FRONT: u32 = 0x0001_0000 | 0x0004_0000;
+const MB_ICONWARNING: u32 = 0x30;
+const MB_YESNO: u32 = 0x4;
+const IDYES: i32 = 6;
+
+fn message_box(title: &str, body: &str, kind: u32) -> i32 {
+   let (title, body) = (wide(title), wide(body));
+   // SAFETY: both strings are NUL-terminated and outlive the call.
+   unsafe {
+      MessageBoxW(
+         ptr::null_mut(),
+         body.as_ptr(),
+         title.as_ptr(),
+         kind | MB_FRONT,
+      )
+   }
+}
+
+/// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
+const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
+const KEY_SET_VALUE: u32 = 0x0002;
+const REG_SZ: u32 = 1;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Sunbird";
+const PROTOCOL_KEY: &str = r"Software\Classes\discord";
+const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
+const KEY_NOTIFY: u32 = 0x0010;
+const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x0004;
+const RRF_RT_REG_SZ: u32 = 0x0002;
+const INFINITE: u32 = u32::MAX;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+   fn RegCreateKeyExW(
+      key: isize,
+      sub_key: *const u16,
+      reserved: u32,
+      class: *const u16,
+      options: u32,
+      desired: u32,
+      security: *const c_void,
+      result: *mut isize,
+      disposition: *mut u32,
+   ) -> i32;
+   fn RegSetValueExW(
+      key: isize,
+      name: *const u16,
+      reserved: u32,
+      kind: u32,
+      data: *const u8,
+      len: u32,
+   ) -> i32;
+   fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
+   fn RegGetValueW(
+      key: isize,
+      sub_key: *const u16,
+      value: *const u16,
+      flags: u32,
+      kind: *mut u32,
+      data: *mut c_void,
+      len: *mut u32,
+   ) -> i32;
+   fn RegNotifyChangeKeyValue(
+      key: isize,
+      watch_subtree: i32,
+      filter: u32,
+      event: *mut c_void,
+      asynchronous: i32,
+   ) -> i32;
+   fn RegCloseKey(key: isize) -> i32;
+}
+
+/// `launcher` quoted and followed by `args`, as a Run value. UTF-16 keeps a
+/// name that is not valid Unicode intact, and file names cannot hold `"`.
+fn run_command(launcher: &Path, args: &str) -> Vec<u16> {
+   use std::os::windows::ffi::OsStrExt as _;
+
+   let quote = u16::from(b'"');
+   std::iter::once(quote)
+      .chain(launcher.as_os_str().encode_wide())
+      .chain([quote])
+      .chain(args.encode_utf16())
+      .chain([0])
+      .collect()
+}
+
+/// `%LOCALAPPDATA%\Sunbird\sunbird.exe`, or the launcher that started this
+/// Discord when it is an installed `sunbird.exe`.
+fn launcher() -> Option<PathBuf> {
+   let started = std::env::var_os("SUNBIRD_RESTART_EXE")
+      .map(PathBuf::from)
+      .filter(|path| {
+         path.is_file()
+            && path
+               .file_name()
+               .is_some_and(|name| name.eq_ignore_ascii_case("sunbird.exe"))
+      });
+   started.or_else(|| {
+      let installed = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+         .join("Sunbird")
+         .join("sunbird.exe");
+      installed.is_file().then_some(installed)
+   })
+}
+
+fn set_autostart(mode: Autostart) -> Result<(), Error> {
+   let command = match mode {
+      Autostart::Disabled => None,
+      Autostart::Normal => Some(run_command(&installed_launcher()?, "")),
+      Autostart::Minimized => Some(run_command(&installed_launcher()?, " -- --start-minimized")),
+   };
+   write_units(RUN_KEY, RUN_VALUE, command.as_deref())
+}
+
+/// Keeps `discord://` links on the launcher. Discord registers its own exe
+/// on every start, later than Sunbird starts, so a link clicked while Discord
+/// is closed would open it without Sunbird. Registrations naming another exe,
+/// like the Electron client's, stay untouched.
+fn claim_links() -> Result<(), Error> {
+   let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
+   let phoenix = std::env::current_exe()
+      .map_err(|err| {
+         Error::Platform {
+            message: format!("current exe: {err}"),
+         }
+      })?
+      .display()
+      .to_string()
+      .to_lowercase();
+   let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
+   thread::Builder::new()
+      .name("sunbird-links".to_owned())
+      .spawn(move || keep_links(watched, &command, &phoenix))
+      .map_err(|err| {
+         Error::Platform {
+            message: format!("links thread: {err}"),
+         }
+      })?;
+   Ok(())
+}
+
+fn keep_links(watched: isize, command: &str, phoenix: &str) {
+   // SAFETY: an unnamed auto-reset event with default security.
+   let changed = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+   if changed.is_null() {
+      log::warn!(
+         "discord links: CreateEventW: {}",
+         std::io::Error::last_os_error()
+      );
+      return;
+   }
+   loop {
+      // Armed before the check, so a write between the check and the wait
+      // still signals.
+      // SAFETY: `watched` is open with KEY_NOTIFY and `changed` is a live
+      // event.
+      let armed =
+         unsafe { RegNotifyChangeKeyValue(watched, 1, REG_NOTIFY_CHANGE_LAST_SET, changed, 1) };
+      if armed != 0 {
+         let err = std::io::Error::from_raw_os_error(armed);
+         log::warn!("discord links: RegNotifyChangeKeyValue: {err}");
+         return;
+      }
+      let reclaim = read_default(LINK_KEY)
+         .is_none_or(|current| current != command && current.to_lowercase().contains(phoenix));
+      if reclaim && let Err(err) = write_value(LINK_KEY, "", Some(command)) {
+         log::warn!("discord links: {err}");
+         return;
+      }
+      // SAFETY: `changed` is a live event handle.
+      unsafe { WaitForSingleObject(changed, INFINITE) };
+   }
+}
+
+/// The default value of `HKEY_CURRENT_USER\{sub_key}`, when it is a string.
+fn read_default(sub_key: &str) -> Option<String> {
+   let sub_key = wide(sub_key);
+   let mut buf = [0u16; 1024];
+   let mut len = u32::try_from(size_of_val(&buf)).unwrap_or(u32::MAX);
+   // SAFETY: `sub_key` is NUL-terminated and `len` is `buf`'s size in bytes.
+   let read = unsafe {
+      RegGetValueW(
+         HKEY_CURRENT_USER,
+         sub_key.as_ptr(),
+         ptr::null(),
+         RRF_RT_REG_SZ,
+         ptr::null_mut(),
+         buf.as_mut_ptr().cast(),
+         &raw mut len,
+      )
+   };
+   if read != 0 {
+      return None;
+   }
+   let units = &buf[..len as usize / 2];
+   let text = units.strip_suffix(&[0]).unwrap_or(units);
+   Some(String::from_utf16_lossy(text))
+}
+
+fn installed_launcher() -> Result<PathBuf, Error> {
+   launcher().ok_or_else(|| {
+      Error::Platform {
+         message: "the Sunbird launcher is not installed".to_owned(),
+      }
+   })
+}
+
+/// Sets `name` under `HKEY_CURRENT_USER\{sub_key}` to `value`, or deletes it
+/// for `None`. An empty `name` is the key's default value.
+fn write_value(sub_key: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+   let value = value.map(wide);
+   write_units(sub_key, name, value.as_deref())
+}
+
+/// Sets `name` under `HKEY_CURRENT_USER\{sub_key}` to the UTF-16 `value`,
+/// including its terminator, or deletes it for `None`.
+fn write_units(sub_key: &str, name: &str, value: Option<&[u16]>) -> Result<(), Error> {
+   let key = open_key(sub_key, KEY_SET_VALUE)?;
+   let name = wide(name);
+   let result = value.map_or_else(
+      || {
+         // SAFETY: `key` is open for setting values and `name` is
+         // NUL-terminated.
+         let deleted = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+         if deleted == 0 || deleted == ERROR_FILE_NOT_FOUND {
+            Ok(())
+         } else {
+            Err(reg_err("RegDeleteValueW", deleted))
+         }
+      },
+      |value| {
+         let len = u32::try_from(size_of_val(value)).unwrap_or(u32::MAX);
+         // SAFETY: `key` is open for setting values and `value` is a
+         // NUL-terminated UTF-16 string of `len` bytes.
+         let set =
+            unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), len) };
+         if set == 0 {
+            Ok(())
+         } else {
+            Err(reg_err("RegSetValueExW", set))
+         }
+      },
+   );
+   // SAFETY: opened above and closed once.
+   unsafe { RegCloseKey(key) };
+   result
+}
+
+/// Opens or creates `HKEY_CURRENT_USER\{sub_key}` with `access`.
+fn open_key(sub_key: &str, access: u32) -> Result<isize, Error> {
+   let sub_key = wide(sub_key);
+   let mut key = 0;
+   // SAFETY: `sub_key` is NUL-terminated and `key` receives the opened handle.
+   let opened = unsafe {
+      RegCreateKeyExW(
+         HKEY_CURRENT_USER,
+         sub_key.as_ptr(),
+         0,
+         ptr::null(),
+         0,
+         access,
+         ptr::null(),
+         &raw mut key,
+         ptr::null_mut(),
+      )
+   };
+   if opened == 0 {
+      Ok(key)
+   } else {
+      Err(reg_err("RegCreateKeyExW", opened))
+   }
+}
+
+fn reg_err(what: &str, code: i32) -> Error {
+   Error::Platform {
+      message: format!("{what}: {}", std::io::Error::from_raw_os_error(code)),
+   }
+}
+
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn alert(title: &str, body: &str) {
+      message_box(title, body, MB_ICONWARNING);
+   }
+
+   fn confirm(title: &str, body: &str) -> bool {
+      message_box(title, body, MB_YESNO | MB_ICONWARNING) == IDYES
+   }
+
+   fn launcher() -> Option<PathBuf> {
+      launcher()
+   }
+
+   fn set_autostart(mode: Autostart) -> Result<(), Error> {
+      set_autostart(mode)
+   }
+
+   fn claim_links() -> Result<(), Error> {
+      claim_links()
+   }
+
    fn copy(text: &str) -> Result<(), Error> {
       copy(text)
    }

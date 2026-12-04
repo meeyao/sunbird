@@ -22,6 +22,7 @@ import struct
 import zipfile
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 
 def read_uleb128(buf: bytes, off: int) -> tuple[int, int]:
@@ -133,9 +134,13 @@ def table_holding(inits: dict[str, list[str]], markers: set[str]) -> list[str]:
 
 def extract_accessibility_ids(repo_root: Path) -> list[str]:
     patterns = set()
-    scan_dirs = [repo_root / "crates" / "runtime" / "src", repo_root / "plugins"]
+    scan_dirs = [
+        repo_root / "crates" / "runtime" / "src",
+        repo_root / "crates" / "runtime-mobile" / "src",
+        repo_root / "plugins",
+    ]
     aid_re = re.compile(
-        r'"((?:composer\.[a-z0-9._:-]+|message\.[a-z0-9._:-]+|search\.[a-z0-9._:-]+|settings\.[a-z0-9._:-]+|profile-[a-z0-9._:-]+|expression\.[a-z0-9._:-]+|phoenix\.[a-z0-9._:{}-]+|main-tabs|suggestions|composer|send|Record Voice Message))"'
+        r'"((?:composer\.[a-z0-9._:-]+|message\.[a-z0-9._:-]+|search\.[a-z0-9._:-]+|settings\.[a-z0-9._:-]+|profile-[a-z0-9._:-]+|expression\.[a-z0-9._:-]+|channel\.[a-z0-9._:-]+|dm\.[a-z0-9._:-]+|phoenix\.[a-z0-9._:{}-]+|main-tabs|suggestions|composer|send|xp-sheet|Avatar|Record Voice Message))"'
     )
     for base in scan_dirs:
         if not base.exists():
@@ -150,7 +155,7 @@ def extract_accessibility_ids(repo_root: Path) -> list[str]:
 
 
 def load_props_in(repo_root: Path) -> list[str]:
-    return re.findall(r'"([^"]+)"', (repo_root / "crates" / "ui" / "src" / "props.in").read_text("utf-8"))
+    return re.findall(r'"([^"]+)"', (repo_root / "crates" / "ui-mobile" / "src" / "props.in").read_text("utf-8"))
 
 
 WIRE_TYPE_HINTS: dict[str, list[str]] = {
@@ -331,11 +336,15 @@ def main() -> None:
         default=str(repo_root / "docs"),
         help="Output directory for JSON and Markdown reference files",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Only compare the APK's prop table with props.in, exiting 1 when a prop moved",
+    )
     args = parser.parse_args()
 
     apk_path = Path(args.apk)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(apk_path) as zf:
         dex = zf.read("classes.dex")
@@ -358,18 +367,29 @@ def main() -> None:
     ]
     props_table = table_holding(inits, {"absolute", "accessibilityActions"})
     props_in = load_props_in(repo_root)
-    shifted = next((i for i, (a, b) in enumerate(zip(props_in, props_table)) if a != b), None)
+    shifted = next(
+        (i for i, (a, b) in enumerate(zip(props_in, props_table, strict=False)) if a != b),
+        None,
+    )
     if shifted is not None:
         print(f"props.in index {shifted} is {props_in[shifted]!r}, the APK has {props_table[shifted]!r}: regenerate props.in")
     elif len(props_table) != len(props_in):
         print(f"the APK appends {len(props_table) - len(props_in)} props after props.in's {len(props_in)}")
+    if args.check:
+        # Props go by position, so only appended ones leave props.in's indices right.
+        if len(props_table) < len(props_in):
+            print(f"the APK has {len(props_table)} props, fewer than props.in's {len(props_in)}")
+        if shifted is not None or len(props_table) < len(props_in):
+            raise SystemExit(1)
+        print(f"props.in's {len(props_in)} props keep their indices")
+        return
 
     # Parse hh.jb modules, methods, and @events
     mod_re = re.compile(r"^([A-Z][A-Za-z0-9_]+) (\d+)$")
     meth_re = re.compile(r"^([A-Z][A-Za-z0-9_]+)\.([A-Za-z0-9_]+) (\d+)$")
     ev_re = re.compile(r"^(@[A-Za-z0-9_]+) (\d+)$")
 
-    modules: dict[str, dict] = {}
+    modules: dict[str, dict[str, Any]] = {}
     methods_by_mod: dict[str, dict[str, int]] = defaultdict(dict)
     events: dict[str, int] = {}
 
@@ -400,6 +420,9 @@ def main() -> None:
 
     aids = extract_accessibility_ids(repo_root)
 
+    host_modules = dict(sorted(modules.items(), key=lambda kv: kv[1]["id"]))
+    host_events = dict(sorted(events.items(), key=lambda kv: kv[1]))
+
     schema = {
         "versionCode": args.version_code,
         "viewKinds": view_kinds,
@@ -407,12 +430,13 @@ def main() -> None:
         "props": props_table,
         "wireTypeHints": WIRE_TYPE_HINTS,
         "overlayProps": OVERLAY_PROPS,
-        "hostModules": dict(sorted(modules.items(), key=lambda kv: kv[1]["id"])),
-        "hostEvents": dict(sorted(events.items(), key=lambda kv: kv[1])),
+        "hostModules": host_modules,
+        "hostEvents": host_events,
         "manaIcons": mana_icons,
         "accessibilityIds": aids,
     }
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / f"phoenix-{args.version_code}.json"
     md_path = out_dir / f"phoenix-{args.version_code}.md"
     json_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")

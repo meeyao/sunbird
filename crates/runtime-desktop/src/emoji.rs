@@ -11,11 +11,8 @@ use std::sync::{
    },
 };
 
-use phoenix_hook::{
-   image::Image,
-   x86::Abi,
-};
-use phoenix_sigs::desktop;
+use phoenix_hook::image::Image;
+use phoenix_sigs::locate;
 
 /// `getEmojiUnavailableReason(&Emoji, &EmojiContext) -> u8`.
 type CheckFn = unsafe extern "C" fn(*const u8, *const u8) -> u8;
@@ -26,35 +23,29 @@ const PREMIUM_LOCKED: u8 = 2;
 const USABLE: u8 = 0xFF;
 
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
+static WASM_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The original check and the context's intention offset.
 static CHECK: OnceLock<(CheckFn, usize)> = OnceLock::new();
 
 /// Hooks the check from [`crate::prepare`], before Discord's threads run.
-pub fn install(image: &Image<'static>) {
-   let found = match desktop::emoji_check(image) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("locate::emoji_check", || locate::emoji_check(ix)) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("emoji check: {err}, Nitro-locked emojis stay locked");
          return;
       },
    };
-   let prologue = desktop::Prologues::of(Abi::of(image)).emoji_check;
    // SAFETY: runs before Discord's threads, and the detour has the check's
    // ABI.
-   let trampoline = match unsafe {
-      image.hook_entry(
-         found.func,
-         prologue.pattern,
-         prologue.len,
-         unavailable_reason as *const () as usize,
-      )
-   } {
-      Ok(trampoline) => trampoline,
-      Err(err) => {
-         log::warn!("emoji check: {err}");
-         return;
-      },
-   };
+   let trampoline =
+      match unsafe { image.hook_entry(found.func, unavailable_reason as *const () as usize) } {
+         Ok(trampoline) => trampoline,
+         Err(err) => {
+            log::warn!("emoji check: {err}");
+            return;
+         },
+      };
    // SAFETY: the trampoline replays the displaced instructions and continues
    // in the check.
    let original = unsafe { std::mem::transmute::<usize, CheckFn>(trampoline) };
@@ -68,12 +59,18 @@ pub fn unlock(on: bool) {
    UNLOCKED.store(on, Ordering::Release);
 }
 
+/// [`unlock`] for wasm plugins, which hold it apart from JS ones.
+pub fn unlock_wasm(on: bool) {
+   WASM_UNLOCKED.store(on, Ordering::Release);
+}
+
 extern "C" fn unavailable_reason(emoji: *const u8, context: *const u8) -> u8 {
    // The jump is written just before `CHECK` is set, all before Discord runs.
    let &(original, intention) = CHECK.wait();
    // SAFETY: the trampoline runs the original check with Phoenix's arguments.
    let reason = unsafe { original(emoji, context) };
-   if reason != PREMIUM_LOCKED || !UNLOCKED.load(Ordering::Acquire) {
+   let unlocked = UNLOCKED.load(Ordering::Acquire) || WASM_UNLOCKED.load(Ordering::Acquire);
+   if reason != PREMIUM_LOCKED || !unlocked {
       return reason;
    }
    // SAFETY: Phoenix passes a live context, and the original just read this

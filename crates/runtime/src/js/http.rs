@@ -1,5 +1,7 @@
 //! `phoenix.fetch` and `phoenix.discord`.
 
+use std::sync::Arc;
+
 use rquickjs::{
    Ctx,
    Exception,
@@ -19,6 +21,10 @@ use crate::{
       },
       intercept::add_discord_hooks,
       state,
+   },
+   permissions::{
+      Permission,
+      Permissions,
    },
    store,
 };
@@ -103,6 +109,8 @@ impl Init {
 /// waits on the network, and returns a promise that settles when it answers.
 pub fn start_fetch<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
+   permissions: Arc<Permissions>,
    url: String,
    init: Option<Object<'js>>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
@@ -116,34 +124,99 @@ pub fn start_fetch<'js>(
       method,
       headers,
       body,
+      follow_redirects: false,
    };
-   in_background(ctx, move || Settlement::Fetch(fetch::send(&request)))
+   in_background(ctx, plugin, move || {
+      Settlement::Fetch(fetch::send_within(request, |url| permissions.fetch(url)))
+   })
 }
 
-/// `phoenix.discord`, Discord's API on the app's own client and session:
-/// `request(path, init)`, `get` and `delete(path, init)`, `post`, `put` and
-/// `patch(path, body, init)`, and `onRequest(filter, handler)`.
-pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
-   fn send<'js>(
-      ctx: &Ctx<'js>,
-      path: String,
-      init: Init,
-   ) -> rquickjs::Result<rquickjs::Promise<'js>> {
-      in_background(ctx, move || {
-         Settlement::Discord(discord::send(
-            &init.method,
-            &path,
-            init.headers,
-            init.body.unwrap_or_default(),
-         ))
-      })
-   }
+fn send<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   permissions: &Permissions,
+   path: String,
+   init: Init,
+) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   allow(ctx, permissions, &init.method, &path)?;
+   in_background(ctx, plugin, move || {
+      Settlement::Discord(discord::send(
+         &init.method,
+         &path,
+         init.headers,
+         init.body.unwrap_or_default(),
+      ))
+   })
+}
 
+fn allow(
+   ctx: &Ctx<'_>,
+   permissions: &Permissions,
+   method: &str,
+   path: &str,
+) -> rquickjs::Result<()> {
+   let needs = if method == "GET" {
+      Permission::DiscordRead
+   } else {
+      Permission::DiscordWrite
+   };
+   if permissions.allows(needs) {
+      return Ok(());
+   }
+   Err(Exception::throw_message(
+      ctx,
+      &format!("{method} {path}: add {needs} to the plugin's // @permissions line"),
+   ))
+}
+
+/// `phoenix.discord.command(name, args)`, one of the client's named commands.
+fn add_command<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   object: &Object<'js>,
+   permissions: &Arc<Permissions>,
+) -> rquickjs::Result<()> {
+   let granted = Arc::clone(permissions);
+   let owner = plugin.to_owned();
+   object.set(
+      "command",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, name: String, args: Opt<Object<'js>>| {
+            allow(&ctx, &granted, "command", &name)?;
+            let args = match args.0 {
+               Some(args) => {
+                  ctx.json_stringify(args)?
+                     .map_or_else(|| Ok("{}".to_owned()), |json| json.to_string())?
+               },
+               None => "{}".to_owned(),
+            };
+            in_background(&ctx, &owner, move || {
+               Settlement::Command(discord::command(&name, &args))
+            })
+         },
+      )?,
+   )
+}
+
+/// `phoenix.discord`, Discord's API on the app's own client and session.
+///
+/// It has `request(path, init)`, `get` and `delete(path, init)`, `post`, `put`
+/// and `patch(path, body, init)`, `command(name, args)`, and
+/// `onRequest(filter, handler)`.
+pub fn discord_object<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   permissions: &Arc<Permissions>,
+) -> rquickjs::Result<Object<'js>> {
    let object = Object::new(ctx.clone())?;
-   add_discord_hooks(ctx, plugin, &object)?;
+   add_discord_hooks(ctx, plugin, &object, permissions)?;
+   let granted = Arc::clone(permissions);
+   let owner = plugin.to_owned();
    object.set(
       "authorize",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         allow(&ctx, &granted, "POST", "/oauth2/authorize")?;
          let client_id = options.get::<_, Option<String>>("clientId")?;
          let redirect_uri = options.get::<_, Option<String>>("redirectUri")?;
          let (Some(client_id), Some(redirect_uri)) = (client_id, redirect_uri) else {
@@ -162,28 +235,38 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
                .get::<_, Option<String>>("responseType")?
                .unwrap_or_else(|| "code".to_owned()),
          };
-         in_background(&ctx, move || Settlement::Text(discord::authorize(&request)))
+         in_background(&ctx, &owner, move || {
+            Settlement::Text(discord::authorize(&request))
+         })
       })?,
    )?;
+   let granted = Arc::clone(permissions);
+   let owner = plugin.to_owned();
    object.set(
       "me",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         allow(&ctx, &granted, "GET", "/users/@me")?;
          let files = state().files_dir();
-         in_background(&ctx, move || {
+         in_background(&ctx, &owner, move || {
             Settlement::Json(store::database(&files).and_then(|db| store::meta(&db, "me")))
          })
       })?,
    )?;
+   add_command(ctx, plugin, &object, permissions)?;
+   let granted = Arc::clone(permissions);
+   let owner = plugin.to_owned();
    object.set(
       "request",
       Function::new(
          ctx.clone(),
-         |ctx: Ctx<'js>, path: String, init: Opt<Object<'js>>| {
-            send(&ctx, path, Init::read(&ctx, init.0)?)
+         move |ctx: Ctx<'js>, path: String, init: Opt<Object<'js>>| {
+            send(&ctx, &owner, &granted, path, Init::read(&ctx, init.0)?)
          },
       )?,
    )?;
    for verb in ["GET", "DELETE"] {
+      let granted = Arc::clone(permissions);
+      let owner = plugin.to_owned();
       object.set(
          verb.to_ascii_lowercase(),
          Function::new(
@@ -191,12 +274,14 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
             move |ctx: Ctx<'js>, path: String, init: Opt<Object<'js>>| {
                let mut init = Init::read(&ctx, init.0)?;
                verb.clone_into(&mut init.method);
-               send(&ctx, path, init)
+               send(&ctx, &owner, &granted, path, init)
             },
          )?,
       )?;
    }
    for verb in ["POST", "PUT", "PATCH"] {
+      let granted = Arc::clone(permissions);
+      let owner = plugin.to_owned();
       object.set(
          verb.to_ascii_lowercase(),
          Function::new(
@@ -207,7 +292,7 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
                if let Some(body) = body.0 {
                   init.set_body(&ctx, body)?;
                }
-               send(&ctx, path, init)
+               send(&ctx, &owner, &granted, path, init)
             },
          )?,
       )?;

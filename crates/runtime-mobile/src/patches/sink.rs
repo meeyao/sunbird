@@ -6,12 +6,14 @@ use std::{
       HashSet,
    },
    sync::{
+      Mutex,
       PoisonError,
       atomic::Ordering,
    },
 };
 
 use memchr::memmem;
+use phoenix_runtime::permissions::badge_target;
 use phoenix_ui_mobile::{
    Op,
    Prop,
@@ -115,7 +117,7 @@ fn unwrap_badge_uris(ops: &mut [Op]) -> bool {
          };
          let hex = &uri[pos + MARKER.len()..];
          let hex = hex.split(['.', '?', '#']).next().unwrap_or(hex);
-         if let Some(decoded) = decode_hex_url(hex) {
+         if let Some(decoded) = badge_target(hex) {
             *uri = decoded;
             unwrapped = true;
          }
@@ -141,20 +143,6 @@ fn unwrap_badge_uris(ops: &mut [Op]) -> bool {
       }
    }
    changed
-}
-
-fn decode_hex_url(hex: &str) -> Option<String> {
-   if hex.is_empty() || !hex.len().is_multiple_of(2) {
-      return None;
-   }
-   let mut bytes = Vec::with_capacity(hex.len() / 2);
-   for pair in hex.as_bytes().as_chunks::<2>().0 {
-      let hi = (pair[0] as char).to_digit(16)?;
-      let lo = (pair[1] as char).to_digit(16)?;
-      bytes.push(u8::try_from((hi << 4) | lo).ok()?);
-   }
-   let url = String::from_utf8(bytes).ok()?;
-   url.starts_with("https://").then_some(url)
 }
 
 /// Feeds a batch to the mirror while no patch is active, so one turned on
@@ -196,6 +184,12 @@ impl Sink for PatchSink {
             return Action::Pass;
          },
       };
+      // A rewrite below may add or drop word lists, which would point the
+      // batch's later patches at other lists.
+      if !phoenix_ui_mobile::resolve_word_patches(&mut ops) {
+         log::warn!("patches: a word patch did not resolve, leaving the batch as sent");
+         return Action::Pass;
+      }
       if debug {
          crate::debug::record_ops(&ops);
       }
@@ -211,7 +205,15 @@ impl Sink for PatchSink {
       } else {
          restored.then_some(ops)
       };
-      rewritten.map_or(Action::Pass, |ops| Action::Replace(encode(&ops)))
+      rewritten.map_or(Action::Pass, |ops| {
+         phoenix_ui_mobile::rejected(&ops).map_or_else(
+            || Action::Replace(encode(&ops)),
+            |why| {
+               blame(&ops, why);
+               Action::Pass
+            },
+         )
+      })
    }
 
    fn dispatch(&self, frame: &[u8]) -> Action {
@@ -548,4 +550,45 @@ struct Splice {
    touched:       HashSet<i32>,
    left:          Vec<i32>,
    recolor:       Vec<(i32, Option<usize>)>,
+}
+
+/// Plugins already told about, so a screen that keeps updating toasts once.
+static BLAMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Names the plugins whose nodes `ops` carries, by the `phoenix.<plugin>.<id>`
+/// accessibility ids Sunbird gives them, when Discord would reject the batch.
+/// The batch goes on as Discord sent it, so the screen keeps working without
+/// them. ponytail: the patch state still counts their nodes as shown, so later
+/// batches touching them may be rejected too; undo the splice if that bites.
+fn blame(ops: &[Op], why: &str) {
+   let mut plugins = ops
+      .iter()
+      .filter_map(|op| {
+         let Op::Create { props, .. } = op else {
+            return None;
+         };
+         let Some(Value::Str(id)) = get_prop(props, Prop::ACCESSIBILITY_ID) else {
+            return None;
+         };
+         id.strip_prefix("phoenix.")?
+            .split_once('.')
+            .map(|(plugin, _)| plugin.to_owned())
+      })
+      .collect::<Vec<_>>();
+   plugins.sort_unstable();
+   plugins.dedup();
+   let named = if plugins.is_empty() {
+      "a Sunbird patch".to_owned()
+   } else {
+      plugins.join(", ")
+   };
+   log::error!("patches: {named} broke a screen update ({why}), showing it without them");
+   let mut blamed = BLAMED.lock().unwrap_or_else(PoisonError::into_inner);
+   if !blamed.contains(&named) {
+      blamed.push(named.clone());
+      drop(blamed);
+      phoenix_runtime::toast(&format!(
+         "{named} broke this screen, so Sunbird left it out"
+      ));
+   }
 }

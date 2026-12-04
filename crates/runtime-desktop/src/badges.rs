@@ -23,7 +23,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate;
 
 use crate::gpui;
 
@@ -49,33 +49,29 @@ static ORIG_MEDIA_FETCH: OnceLock<MediaFetchFn> = OnceLock::new();
 
 /// Locates and inline-hooks `libdiscord_media::fetch` during
 /// [`crate::prepare`].
-pub fn install(image: &Image<'static>) {
-   let func = match desktop::media_fetch(image) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let func = match crate::located::get("locate::media_fetch", || {
+      locate::media_fetch(ix).map(|func| func.start)
+   }) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("desktop badges: {err}, custom badge icons disabled");
          return;
       },
    };
-   let pro = desktop::Prologues::of(phoenix_hook::x86::Abi::of(image)).media_fetch;
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `media_fetch_detour` matches `libdiscord_media::fetch`'s exact Rust ABI
    // (`this, url.ptr, url.len, max_bytes -> Pin<Box<dyn Future>>`).
-   let trampoline = match unsafe {
-      image.hook_entry(
-         func,
-         pro.pattern,
-         pro.len,
-         media_fetch_detour as *const () as usize,
-      )
-   } {
-      Ok(trampoline) => trampoline,
-      Err(err) => {
-         log::warn!("desktop badges: media_fetch hook failed: {err}");
-         return;
-      },
-   };
-   // SAFETY: `trampoline` replays the 15-byte prologue and jumps to `func + 15`.
+   let trampoline =
+      match unsafe { image.hook_entry(func, media_fetch_detour as *const () as usize) } {
+         Ok(trampoline) => trampoline,
+         Err(err) => {
+            log::warn!("desktop badges: media_fetch hook failed: {err}");
+            return;
+         },
+      };
+   // SAFETY: `trampoline` replays the 15-byte prologue and jumps to `func +
+   // 15`.
    let orig = unsafe { std::mem::transmute::<usize, MediaFetchFn>(trampoline) };
    let _ = ORIG_MEDIA_FETCH.set(orig);
    log::info!("desktop badges: hooked libdiscord_media::fetch @ {func:#x}");

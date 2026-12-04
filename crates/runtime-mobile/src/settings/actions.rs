@@ -11,14 +11,13 @@ use phoenix_runtime::{
 };
 
 use crate::settings::{
-   COLOR_ERROR,
-   COLOR_STRING,
    Field,
    Job,
    LOG_QUEUED,
    Press,
    TITLE,
    settings,
+   theme::Color,
 };
 
 fn plugin(index: usize) -> Option<PluginInfo> {
@@ -31,7 +30,11 @@ pub fn act(job: &Job) {
    match *job {
       Job::Log => LOG_QUEUED.store(false, Ordering::Relaxed),
       // The editor is multiline: Enter is a newline there, and Save saves.
-      Job::Submit(Field::Code(_)) | Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh => {},
+      Job::Submit(Field::Code(_))
+      | Job::NavigateTo(_)
+      | Job::Draft(..)
+      | Job::Refresh
+      | Job::ThemeChanged => {},
       Job::Submit(field) => submit(field),
       Job::Picked(ref picked) => {
          match picked {
@@ -41,8 +44,10 @@ pub fn act(job: &Job) {
             Ok(None) => {},
             Err(err) => {
                log::error!("file picker: {err}");
-               settings().install_status =
-                  Some((format!("The file picker failed: {err}"), COLOR_ERROR));
+               settings().install_status = Some((
+                  format!("The file picker failed: {err}"),
+                  Color::Error.argb(),
+               ));
             },
          }
       },
@@ -80,7 +85,10 @@ fn submit(field: Field) {
                };
                Chosen::Number(number)
             },
-            Control::Switch(_) | Control::Select { .. } | Control::Button => return,
+            Control::Switch(_)
+            | Control::Select { .. }
+            | Control::Multi { .. }
+            | Control::Button => return,
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
@@ -104,13 +112,16 @@ fn press(pressed: Press) {
          if let (Some(plugin), Some(source)) = (plugin(index), draft) {
             match phoenix_runtime::save_source(&plugin.name, source) {
                Ok(()) => log::info!("saved {} and restarted it", plugin.name),
-               Err(err) => log::error!("saving {} failed: {err}", plugin.name),
+               Err(err) => {
+                  log::error!("saving {} failed: {err}", plugin.name);
+                  let _ = crate::picker::toast(&err.to_string());
+               },
             }
          }
       },
       Press::Toggle(index) => {
          if let Some(plugin) = plugin(index) {
-            phoenix_runtime::set_enabled(&plugin.name, !plugin.enabled);
+            phoenix_runtime::set_enabled(&plugin.name, !plugin.state.is_on());
          }
       },
       Press::Reload(index) => {
@@ -143,21 +154,15 @@ fn press(pressed: Press) {
          }
       },
       Press::Choose(index, at, option) => {
-         let Some(plugin) = plugin(index) else {
-            return;
-         };
-         if let Some(setting) = plugin.settings.get(at)
-            && let Control::Select { options, .. } = &setting.control
-            && let Some(choice) = options.get(option)
+         if let Some(plugin) = plugin(index)
+            && let Some(setting) = plugin.settings.get(at)
+            && let Some(value) = setting.control.pick(option)
          {
-            phoenix_runtime::set_setting(
-               &plugin.name,
-               &setting.key,
-               Chosen::Text(choice.value.clone()),
-            );
+            phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
          }
       },
       Press::Listed(index) => listed(index),
+      Press::CheckUpdates => check_updates(),
       Press::ApplyUpdate => {
          phoenix_runtime::update::apply();
       },
@@ -173,8 +178,24 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
-      Press::OpenMain | Press::OpenConsole | Press::OpenPlugin(_) | Press::Back => {},
+      Press::StartDiscordUpdate => {
+         #[cfg(target_os = "android")]
+         crate::discord_update::start();
+      },
+      Press::OpenMain
+      | Press::OpenConsole
+      | Press::OpenPlugin(_)
+      | Press::OpenDiscordUpdate
+      | Press::Measure
+      | Press::Back => {},
    }
+}
+
+/// Sunbird's and its plugins' updates, and on Android Discord's.
+fn check_updates() {
+   phoenix_runtime::update::check_now();
+   #[cfg(target_os = "android")]
+   std::thread::spawn(crate::discord_update::check);
 }
 
 /// Flips a listed plugin's switch. An absent plugin installs, an installed one
@@ -198,16 +219,18 @@ fn listed(index: usize) {
             &plugin.name,
          );
       },
-      Some(info) if !info.installed => phoenix_runtime::set_enabled(&info.name, !info.enabled),
+      Some(info) if !info.installed => {
+         phoenix_runtime::set_enabled(&info.name, !info.state.is_on());
+      },
       Some(info) => {
          settings().install_status = Some(match phoenix_runtime::uninstall(&info.name) {
             Ok(outcome) => {
                (
                   format!("{}.", uninstalled(&info.name, outcome)),
-                  COLOR_STRING,
+                  Color::String.argb(),
                )
             },
-            Err(err) => (format!("Uninstall failed: {err}"), COLOR_ERROR),
+            Err(err) => (format!("Uninstall failed: {err}"), Color::Error.argb()),
          });
       },
    }
@@ -227,12 +250,12 @@ fn installed(result: Result<Installed, phoenix_runtime::Error>, from: &str) {
          log::info!("{installed} from {from}");
          (
             format!("{installed}. It is on the {TITLE} page now."),
-            COLOR_STRING,
+            Color::String.argb(),
          )
       },
       Err(err) => {
          log::error!("install failed: {err}");
-         (format!("Install failed: {err}"), COLOR_ERROR)
+         (format!("Install failed: {err}"), Color::Error.argb())
       },
    };
    settings().install_status = Some(status);

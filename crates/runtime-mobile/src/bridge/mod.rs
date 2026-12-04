@@ -107,10 +107,15 @@ pub fn haptics_disabled() -> bool {
 
 /// Suppresses haptic feedback until [`enable_haptics`] or [`forget_haptics`].
 pub fn disable_haptics(plugin: String) -> u64 {
-   static NEXT: AtomicU64 = AtomicU64::new(1);
-   let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+   let handle = next_handle();
    haptics_locks(|locks| locks.push((handle, plugin)));
    handle
+}
+
+/// A fresh handle for a hold, unique across every kind of hold.
+pub fn next_handle() -> u64 {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Releases one [`disable_haptics`] handle.
@@ -130,7 +135,7 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
 }
 
 /// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
-/// which only Discord's requests need.
+/// which only Discord's requests and theme need.
 fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    if phoenix_runtime::remote::enabled()
       && let Some((module, method)) = phoenix_wire::HostCall::target(head)
@@ -139,6 +144,10 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    }
    if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
       return Action::Drop;
+   }
+   if crate::settings::theme::wants(head) {
+      crate::settings::theme::set_theme(&frame());
+      return Action::Pass;
    }
    if discord::wants(head) {
       discord::intercept_call(&frame())

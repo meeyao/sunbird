@@ -1,8 +1,18 @@
-//! `phoenix.commands`, send interceptors and emoji picks.
+//! `phoenix.commands`, send interceptors and emoji and sticker picks.
 
-use phoenix_runtime::js::{
-   Engine,
-   Registry,
+use std::cell::RefCell;
+
+use phoenix_runtime::{
+   js::{
+      Engine,
+      Registry,
+      checked_icon,
+      restart_budget,
+   },
+   permissions::{
+      Permission,
+      Permissions,
+   },
 };
 use rquickjs::{
    CatchResultExt,
@@ -58,6 +68,19 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
             execute.clone(),
          ))
       });
+      let builtin = text
+         .strip_prefix('/')
+         .and_then(|rest| rest.split_whitespace().next())
+         .is_some_and(|name| name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND));
+      if invoked.is_none() && builtin {
+         match context.channel_id.clone() {
+            Some(channel) => {
+               std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
+            },
+            None => phoenix_runtime::toast("Open a channel to send the debug report to"),
+         }
+         return Sent::Cancel;
+      }
       if let Some((name, args, plugin, execute)) = invoked {
          let result = match execute
             .call::<_, Value<'_>>((args, argument.clone()))
@@ -91,6 +114,7 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
          .collect::<Vec<_>>();
       drop((core, registry));
       for (plugin, function) in interceptors {
+         restart_budget(&ctx);
          match function
             .call::<_, Value<'_>>((value.clone(), argument.clone()))
             .catch(&ctx)
@@ -114,29 +138,50 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
 
 /// Asks the `onEmojiPick` handlers about a press on custom emoji `id` in
 /// the picker. Returns the text the first one puts in the message box.
+pub fn pick_emoji(engine: &Engine, id: &str, context: &UiContext) -> Option<String> {
+   ask(engine, Picker::Emoji, id, context, |result| {
+      result.as_string().and_then(|text| text.to_string().ok())
+   })
+}
+
+/// Whether an `onStickerPick` handler took the press on sticker `id`.
+pub fn pick_sticker(engine: &Engine, id: &str, context: &UiContext) -> bool {
+   ask(engine, Picker::Sticker, id, context, |result| {
+      result.as_bool().filter(|taken| *taken)
+   })
+   .is_some()
+}
+
+/// The first answer of `picker`'s handlers that `answer` takes.
 #[expect(
    clippy::needless_collect,
    reason = "the registry borrow must drop before the handlers run"
 )]
-pub fn pick_emoji(engine: &Engine, id: &str, context: &UiContext) -> Option<String> {
+fn ask<T>(
+   engine: &Engine,
+   picker: Picker,
+   id: &str,
+   context: &UiContext,
+   answer: impl Fn(Value<'_>) -> Option<T>,
+) -> Option<T> {
    engine.with(|ctx| {
       let registry = ctx.userdata::<Mobile<'_>>()?;
       let argument = context_object(&ctx, context).ok()?;
-      let pickers = registry
-         .pickers
+      let handlers = picker
+         .handlers(&registry)
          .borrow()
          .iter()
          .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
          .collect::<Vec<_>>();
       drop(registry);
-      pickers.into_iter().find_map(|(plugin, function)| {
+      handlers.into_iter().find_map(|(plugin, function)| {
          match function
             .call::<_, Value<'_>>((id, argument.clone()))
             .catch(&ctx)
          {
-            Ok(result) => result.as_string().and_then(|text| text.to_string().ok()),
+            Ok(result) => answer(result),
             Err(err) => {
-               log::error!("[{plugin}] onEmojiPick: {err}");
+               log::error!("[{plugin}] {}: {err}", picker.api());
                None
             },
          }
@@ -148,6 +193,7 @@ pub fn pick_emoji(engine: &Engine, id: &str, context: &UiContext) -> Option<Stri
 pub fn patch_api<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
+   permissions: &Permissions,
    api: &Object<'js>,
    messages: &Object<'js>,
 ) -> rquickjs::Result<()> {
@@ -164,10 +210,25 @@ pub fn patch_api<'js>(
       "onEmojiPick",
       Function::new(
          ctx.clone(),
-         move |ctx: Ctx<'js>, function: Function<'js>| on_emoji_pick(&ctx, &name, function),
+         move |ctx: Ctx<'js>, function: Function<'js>| {
+            on_pick(&ctx, &name, function, Picker::Emoji)
+         },
       )?,
    )?;
-   api.set("ui", ui_object(ctx, plugin)?)?;
+   let name = plugin.to_owned();
+   messages.set(
+      "onStickerPick",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, function: Function<'js>| {
+            on_pick(&ctx, &name, function, Picker::Sticker)
+         },
+      )?,
+   )?;
+   api.set(
+      "ui",
+      ui_object(ctx, plugin, permissions.allows(Permission::Hooks))?,
+   )?;
    api.set("commands", commands_object(ctx, plugin)?)
 }
 
@@ -199,7 +260,7 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
             description: options
                .get::<_, Option<String>>("description")?
                .unwrap_or_default(),
-            icon:        options.get("icon")?,
+            icon:        checked_icon(&ctx, &owner, options.get("icon")?)?,
             plugin:      owner.clone(),
          });
          remover(
@@ -267,10 +328,45 @@ fn on_send<'js>(
    )
 }
 
-fn on_emoji_pick<'js>(
+#[derive(Clone, Copy)]
+pub enum Picker {
+   Emoji,
+   Sticker,
+}
+
+impl Picker {
+   pub const ALL: [Self; 2] = [Self::Emoji, Self::Sticker];
+
+   pub const fn handlers<'a, 'js>(
+      self,
+      registry: &'a Mobile<'js>,
+   ) -> &'a RefCell<Vec<(u64, String, Function<'js>)>> {
+      match self {
+         Self::Emoji => &registry.pickers,
+         Self::Sticker => &registry.sticker_picks,
+      }
+   }
+
+   const fn api(self) -> &'static str {
+      match self {
+         Self::Emoji => "onEmojiPick",
+         Self::Sticker => "onStickerPick",
+      }
+   }
+
+   pub fn count(self, count: usize) {
+      match self {
+         Self::Emoji => patches::set_emoji_pickers(count),
+         Self::Sticker => patches::set_sticker_pickers(count),
+      }
+   }
+}
+
+fn on_pick<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    function: Function<'js>,
+   picker: Picker,
 ) -> rquickjs::Result<Function<'js>> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -278,19 +374,18 @@ fn on_emoji_pick<'js>(
    let registry = ctx
       .userdata::<Mobile<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-   registry
-      .pickers
-      .borrow_mut()
-      .push((id, plugin.to_owned(), function));
-   patches::set_emoji_pickers(registry.pickers.borrow().len());
+   let mut handlers = picker.handlers(&registry).borrow_mut();
+   handlers.push((id, plugin.to_owned(), function));
+   picker.count(handlers.len());
+   drop(handlers);
    drop(registry);
    remover(
       ctx,
       move |ctx| {
          if let Some(registry) = ctx.userdata::<Mobile<'js>>() {
-            let mut pickers = registry.pickers.borrow_mut();
-            pickers.retain(|(existing, ..)| *existing != id);
-            patches::set_emoji_pickers(pickers.len());
+            let mut handlers = picker.handlers(&registry).borrow_mut();
+            handlers.retain(|(existing, ..)| *existing != id);
+            picker.count(handlers.len());
          }
       },
       None,
