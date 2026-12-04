@@ -34,6 +34,10 @@ embedded assets or starts its threads. `PHOENIX_HOME` defaults to
 `$PHOENIX_HOME/theme.json` is read once per launch. A palette change needs a
 client restart; there is no hot reload.
 
+Newer Phoenix builds start on the `midnight` theme, not `darker`, so the
+shipped presets list both. Check `appearance: first frame's theme theme=...` in
+the log before blaming the palette.
+
 ```json
 {
   "themes": ["darker"],
@@ -48,8 +52,9 @@ client restart; there is no hot reload.
 }
 ```
 
-- `themes` defaults to `["darker"]`, the base theme Phoenix starts with. Other
-  ids patch their embedded theme object too.
+- `themes` defaults to `["darker"]`, the base theme Phoenix started with before
+  `midnight` became the default. Patches every listed id; the presets use
+  `["midnight", "darker"]`.
 - `colors` maps theme token names to `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`
   values. Alpha defaults to `ff`. Only listed tokens change.
 - `square` is the system24-style unrounding flag (see below). Off by default.
@@ -78,6 +83,14 @@ alone.
 
 Because the patch is before parsing, the colors are ordinary Mana theme values:
 no hooks, no redraws and no repack.
+
+## Build expiry
+
+Alpha builds refuse to run 14 days after their build stamp. The loader's
+`config::patch_build_expiry` (on by default in `launcher.conf`) rewrites
+`build_expiry`'s state to its own "not expiring" tail, so a pinned build keeps
+working. The log shows `build expiry: off`. Without it, the client shows
+`This build expires in N days` and eventually `Build expired`.
 
 ## Square mode
 
@@ -115,9 +128,15 @@ extracting a new AppImage.
 
 Phoenix embeds its own TTFs (gg sans, gg sans mono, ABC Ginto Nord, ABC Ginto
 Discord Nord) and asks for them by family name, so system font aliases do not
-change channel names or other embedded-font UI. The build-2233 workaround
-replaces the TTF payloads in the extracted binary with Hack subsets
-(Latin-1/punctuation) in place.
+change channel names or other embedded-font UI. `sunbird/scripts/patch-fonts.py`
+parses the binary for sfnt tables, keeps the UI families, and overwrites each
+face with a renamed Hack subset (ASCII, Latin-1, punctuation) in place. It
+scans rather than using fixed offsets:
+
+```sh
+sunbird/scripts/patch-fonts.py --list path/to/discord-phoenix   # report
+sunbird/scripts/patch-fonts.py        path/to/discord-phoenix   # patch
+```
 
 ### BlobMask avatars and guild icons
 
@@ -132,8 +151,9 @@ fill routine:
          -> b8 ff 00 00 00   mov eax, 255
 ```
 
-Five bytes, same length. Guard on the original bytes before writing; a new
-build will move the site. This squares member/DM/message avatars and guild
+Five bytes, same length. `tools/square-blob.py` finds the site by pattern and
+confirms it through the ELF program headers (the `divss` divisor must be
+`255.0`), so a new build needs no offset update. This squares member/DM/message avatars and guild
 icons, but not the rail home button background or the SVG status dots.
 
 ## Generating the palette
