@@ -5,8 +5,6 @@ use phoenix_runtime::{
    PluginInfo,
    PluginState,
 };
-use phoenix_ui_mobile::Prop;
-use phoenix_wire::Value;
 
 use crate::settings::{
    Field,
@@ -18,13 +16,15 @@ use crate::settings::{
    rows::{
       InputKind,
       button_row,
+      danger,
+      notice_section,
+      picked_row,
       section,
       select_row,
       switch_row,
       text_field,
       value_row,
    },
-   theme::Color,
    tree::Tree,
 };
 
@@ -43,7 +43,7 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
          subtitle.as_deref(),
          plugin.state.is_on(),
          Press::Toggle(index),
-         Press::Toggle(index),
+         None,
       )
    } else {
       value_row("Enabled", "Unsupported")
@@ -53,34 +53,30 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
       sections.push(section("Settings", rows));
    }
    sections.extend(fields);
-   let mut actions = vec![button_row(
-      "Edit code",
-      ICON_CONSOLE,
-      Some(Press::EditCode(index)),
-      true,
-   )];
+   // A wasm plugin is a compiled binary, with no source to edit.
+   let mut actions = Vec::new();
+   if !phoenix_runtime::runs_wasm(&plugin.name) {
+      actions.push(button_row(
+         "Edit code",
+         ICON_CONSOLE,
+         Some(Press::EditCode(index)),
+         true,
+      ));
+   }
    if plugin.state.supported() {
       actions.push(button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false));
    }
    if plugin.installed {
-      let mut uninstall = button_row(
+      actions.push(danger(button_row(
          "Uninstall",
          ICON_UNINSTALL,
          Some(Press::Uninstall(index)),
          false,
-      );
-      // `root > row > [icon, label]`, both in the danger color.
-      if let Some(row) = uninstall.kids.first_mut() {
-         if let Some(icon) = row.kids.get_mut(0) {
-            icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
-         }
-         if let Some(label) = row.kids.get_mut(1) {
-            label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
-         }
-      }
-      actions.push(uninstall);
+      )));
    }
-   sections.push(section("", actions));
+   if !actions.is_empty() {
+      sections.push(section("", actions));
+   }
    let mut info = vec![value_row("Name", &plugin.name)];
    for (label, value) in [
       ("Version", &plugin.header.version),
@@ -112,13 +108,12 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
       let press = Press::Setting(index, at);
       let description = setting.description.as_deref();
       let field = |value: &str, entry| {
-         let input = text_field(
-            Field::Setting(index, at),
-            None,
-            description.unwrap_or(""),
-            value,
-            entry,
-         );
+         let hint = match &setting.control {
+            Control::Slider { min, max, .. } => format!("{min} to {max}"),
+            Control::Color(_) => "#rrggbb".to_owned(),
+            _ => description.unwrap_or_default().to_owned(),
+         };
+         let input = text_field(Field::Setting(index, at), None, &hint, value, entry);
          section(&setting.title, vec![input])
       };
       match &setting.control {
@@ -129,7 +124,7 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
                description,
                *on,
                press,
-               press,
+               None,
             ));
          },
          Control::Button => {
@@ -139,21 +134,30 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
             }
             rows.push(row);
          },
+         Control::Notice { danger } => {
+            fields.push(notice_section(
+               &setting.title,
+               description.unwrap_or(""),
+               *danger,
+            ));
+         },
+         // The runtime lists no shortcuts on phones.
+         Control::Shortcut { .. } => {},
          Control::Text(current) => fields.push(field(current, InputKind::Text)),
          Control::Secret(current) => fields.push(field(current, InputKind::Secret)),
-         Control::Number(number) => fields.push(field(&number.to_string(), InputKind::Number)),
+         // Like theme parameters, these use the settings worker's submit
+         // event. It has no slider drag event.
+         Control::Number(number) | Control::Slider { value: number, .. } => {
+            fields.push(field(&number.to_string(), InputKind::Number));
+         },
+         Control::Color(hex) => fields.push(field(hex, InputKind::Text)),
          Control::Select { options, chosen } => {
-            let rows = (0..)
-               .zip(options)
-               .map(|(option, choice)| {
-                  select_row(
-                     &choice.label,
-                     choice.value == *chosen,
-                     Press::Choose(index, at, option),
-                  )
-               })
-               .collect();
-            fields.push(section(&setting.title, rows));
+            let picked = options
+               .iter()
+               .find(|choice| choice.value == *chosen)
+               .map_or("Select", |choice| choice.label.as_str());
+            let row = picked_row(picked, Press::OpenSelect(index, at));
+            fields.push(section(&setting.title, vec![row]));
          },
          Control::Multi { options, chosen } => {
             let rows = (0..)

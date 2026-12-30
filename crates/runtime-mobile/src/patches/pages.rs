@@ -13,6 +13,10 @@ use phoenix_ui_mobile::{
 use phoenix_wire::Value;
 
 use crate::{
+   host::{
+      self,
+      Method,
+   },
    js::page::page_closed,
    patches::{
       ACTIVE,
@@ -24,6 +28,10 @@ use crate::{
       Place,
       Slot,
       SlotKind,
+      mount::{
+         MountNode,
+         to_draft,
+      },
       patches,
       worker::{
          Job,
@@ -73,6 +81,25 @@ pub fn close_page(id: u32) {
    queue(Job::ClosePage(id));
 }
 
+/// Pushes page `id` with a plugin's own tree as its content, its callbacks
+/// those of mount `mount`.
+pub fn open_view(id: u32, title: String, mount: u32, node: MountNode) {
+   ACTIVE.store(true, Ordering::Release);
+   queue(Job::OpenTree {
+      id,
+      title,
+      root: to_draft(mount, node),
+   });
+}
+
+/// Redraws page `id`'s plugin tree in place.
+pub fn redraw_view(id: u32, mount: u32, node: MountNode) {
+   queue(Job::ReplaceTree {
+      id,
+      root: to_draft(mount, node),
+   });
+}
+
 const PAGE_HEADER_SPACER: u32 = 0x4E1;
 const PAGE_CONTENT: u32 = 0x4E4;
 const PAGE_HEADER: u32 = 0x562;
@@ -115,6 +142,51 @@ impl Patches {
          self.trees.insert(id, Shown { content, root });
       }
       ops
+   }
+
+   /// Keeps mounted subtree `id`'s views as `ops` built them from `root`, so
+   /// [`Self::replace_mount`] can redraw it in place.
+   pub fn remember_mount(&mut self, id: u32, ops: &[Op], root: i32) {
+      if let Some(placed) = Placed::from_ops(ops, root) {
+         self.mounted.insert(id, placed);
+      }
+   }
+
+   /// Draws `root` in place of mounted subtree `id`, keeping every view whose
+   /// kind did not change, so a sheet stays open and a list keeps its scroll.
+   pub fn replace_mount(&mut self, id: u32, root: Draft) -> Vec<Op> {
+      let Some(old) = self.mounted.remove(&id) else {
+         return Vec::new();
+      };
+      let Some(at) = self
+         .slots
+         .iter()
+         .position(|slot| slot.kind == SlotKind::Mounted(id))
+      else {
+         return Vec::new();
+      };
+      let mut out = Vec::new();
+      let mut dead = Vec::new();
+      let was = old.id;
+      let root = self.reconcile(old, root, None, &mut out, &mut dead);
+      self.forget_ids(&dead);
+      let slot = &mut self.slots[at];
+      slot.all.retain(|known| !dead.contains(known));
+      let mut drawn = Vec::new();
+      root.ids(&mut drawn);
+      drawn.retain(|id| !slot.all.contains(id));
+      slot.all.extend(drawn);
+      let parent = slot.parent;
+      if root.id != was {
+         slot.roots = vec![root.id];
+         let ids = self.merged(parent);
+         out.push(Op::Children { id: parent, ids });
+      }
+      if !dead.is_empty() {
+         out.push(Op::Delete { ids: dead });
+      }
+      self.mounted.insert(id, root);
+      out
    }
 
    /// Draws `root` in place of wasm page `id`'s tree, keeping the page open
@@ -485,7 +557,14 @@ fn code(text: &str, monospace: bool, highlight: bool) -> Draft {
    if monospace {
       content.set(Prop::FONT_FAMILY, Some(Value::Str("monospace".to_owned())));
    }
-   if highlight && text.len() <= 48 * 1024 {
+   if highlight {
+      highlight_code(&mut content, text);
+   }
+   content
+}
+
+pub(super) fn highlight_code(content: &mut Draft, text: &str) {
+   if text.len() <= 48 * 1024 {
       let spans = crate::highlight::js(text)
          .into_iter()
          .map(|(kind, run)| {
@@ -504,7 +583,6 @@ fn code(text: &str, monospace: bool, highlight: bool) -> Draft {
          .collect();
       content.set(prop!("spans"), Some(Value::Arr(spans)));
    }
-   content
 }
 
 fn boxed(content: Draft) -> Draft {
@@ -527,8 +605,9 @@ pub struct Shown {
    root:    Placed,
 }
 
-/// A view of a wasm page as last sent, so a redraw sends only what changed.
-struct Placed {
+/// A view of a wasm page or a mounted subtree as last sent, so a redraw sends
+/// only what changed.
+pub struct Placed {
    id:    i32,
    kind:  ViewKind,
    props: Props,
@@ -579,8 +658,27 @@ pub fn open(id: u32, title: &str, root: Draft) -> Vec<Op> {
    let ops = patches().open_tree(id, title, root);
    if ops.is_empty() {
       tree::closed(id);
+   } else {
+      hide_keyboard();
    }
    ops
+}
+
+/// Pushes plugin full-screen page `id`.
+pub fn open_sections(id: u32, title: &str, sections: Vec<PageSection>) -> Vec<Op> {
+   let ops = patches().open_page(id, title, sections);
+   if !ops.is_empty() {
+      hide_keyboard();
+   }
+   ops
+}
+
+/// Hides the keyboard, which stays up over a page pushed while the message box
+/// has focus.
+fn hide_keyboard() {
+   if let Err(err) = host::send(Method::KeyboardDismiss, &[], Vec::new()) {
+      log::warn!("open_page: the keyboard stays up: {err}");
+   }
 }
 
 pub fn close(id: u32) -> Vec<Op> {

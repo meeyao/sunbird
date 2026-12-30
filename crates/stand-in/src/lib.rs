@@ -9,6 +9,7 @@
 //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.
 
 use std::{
+   collections::VecDeque,
    ffi::c_void,
    hint::black_box,
    slice,
@@ -19,6 +20,7 @@ use std::{
 use phoenix_sigs::{
    HandlerResult,
    REST_WORDS,
+   RESULT_WORDS,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -61,12 +63,22 @@ struct Event {
    rest: [u64; REST_WORDS],
 }
 
-const OK: HandlerResult = HandlerResult::ok(usize::MAX - 1);
+/// The first word of a handler's success.
+const OK: usize = usize::MAX - 1;
 
-/// The result shape the loader expects on this target.
+/// A handler's success. The loader's `ok_word` counts the constants handlers
+/// store first in their result, so only this one stores one there.
+const fn ok() -> HandlerResult {
+   let mut result = HandlerResult([black_box(0); RESULT_WORDS]);
+   result.0[0] = OK;
+   result
+}
+
+/// The result shape the loader expects on this target, with a computed
+/// first word.
 const fn bad_payload() -> HandlerResult {
-   let mut result = OK;
-   result.0[0] = 0;
+   let mut result = ok();
+   result.0[0] = black_box(0);
    result.0[1] = 1;
    result
 }
@@ -123,10 +135,17 @@ struct Deleted {
 
 struct Store {
    messages: Vec<Message>,
+   other:    bool,
 }
 
 static STORE: Mutex<Store> = Mutex::new(Store {
    messages: Vec::new(),
+   other:    false,
+});
+
+static OTHER_STORE: Mutex<Store> = Mutex::new(Store {
+   messages: Vec::new(),
+   other:    true,
 });
 
 /// # Safety
@@ -153,7 +172,7 @@ extern "C" fn message_create(
    );
    // SAFETY: dispatch passes the locked store.
    unsafe { &mut *store }.messages.push(message);
-   OK
+   ok()
 }
 
 extern "C" fn message_update(
@@ -175,7 +194,7 @@ extern "C" fn message_update(
       println!("[stand-in] edited {}: {}", update.id, update.content);
       *message = update;
    }
-   OK
+   ok()
 }
 
 extern "C" fn message_delete(
@@ -192,14 +211,94 @@ extern "C" fn message_delete(
       .messages
       .retain(|message| message.id != deleted.id);
    println!("[stand-in] deleted {}", deleted.id);
-   OK
+   ok()
+}
+
+/// The payloads [`accept`] took, oldest first, as the hooks before it left
+/// them.
+static TAKEN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// The other signed-in account has none of the first account's channels.
+extern "C" fn accept(store: *mut Store, event: *const Event, _ctx: *mut c_void) -> HandlerResult {
+   // SAFETY: dispatch passes the locked store and a live event.
+   if unsafe { (*store).other && (*event).name.as_str() == Some("MESSAGE_UPDATE") } {
+      return bad_payload();
+   }
+   // SAFETY: dispatch passes a live event.
+   let Some(data) = (unsafe { (*event).data.as_str() }).filter(|data| !data.is_empty()) else {
+      return bad_payload();
+   };
+   TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push_back(data.to_owned());
+   ok()
+}
+
+/// Moves the oldest payload an added event's handler took into `out` and
+/// returns its length, 0 when none is left or it is longer than `cap`.
+///
+/// # Safety
+///
+/// `out` points at `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, cap: usize) -> usize {
+   let taken = TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .pop_front()
+      .unwrap_or_default();
+   if taken.len() > cap {
+      return 0;
+   }
+   // SAFETY: the caller gives `cap` writable bytes, and `taken` fits.
+   unsafe { out.copy_from_nonoverlapping(taken.as_ptr(), taken.len()) };
+   taken.len()
+}
+
+/// The table [`stand_in_gateway_events`] built, which replaces [`REGISTRY`].
+static EVENTS: Mutex<&'static [Entry]> = Mutex::new(&[]);
+
+// SAFETY: every pointer in an entry names leaked, immutable data or code.
+unsafe impl Send for Entry {}
+// SAFETY: as above.
+unsafe impl Sync for Entry {}
+
+/// Replaces the registry with one `{name, handler}` record per line of
+/// `names`, the way a build with those events lays its table out, and returns
+/// the first record. Call it before anything hooks the registry.
+///
+/// # Safety
+///
+/// `names` points at `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_events(names: *const u8, len: usize) -> *const c_void {
+   // SAFETY: forwarded from the caller.
+   let bytes = unsafe { slice::from_raw_parts(names, len) };
+   let entries = String::from_utf8_lossy(bytes)
+      .lines()
+      .filter(|name| !name.is_empty())
+      .map(|name| {
+         Entry {
+            name:    Str::new(name.to_owned().leak()),
+            handler: black_box(accept),
+         }
+      })
+      .collect::<Vec<Entry>>()
+      .leak();
+   *EVENTS
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = entries;
+   entries.as_ptr().cast()
 }
 
 #[derive(Deserialize)]
 struct Frame<'a> {
-   t: &'a str,
+   #[serde(default)]
+   other: bool,
+   t:     &'a str,
    #[serde(borrow)]
-   d: &'a RawValue,
+   d:     &'a RawValue,
 }
 
 /// Dispatches one gateway frame. Returns false for malformed frames, unknown
@@ -219,7 +318,15 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) 
    // black_box keeps LTO from folding the table into a switch with the handlers
    // inlined, which would leave nothing for the registry anchor to find.
    let registry = black_box(&REGISTRY);
-   let Some(entry) = registry.0.iter().find(|entry| {
+   let added = *EVENTS
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   let entries = if added.is_empty() {
+      &registry.0[..]
+   } else {
+      added
+   };
+   let Some(entry) = entries.iter().find(|entry| {
       // SAFETY: registry names are static strings.
       (unsafe { entry.name.as_str() }) == Some(frame.t)
    }) else {
@@ -231,10 +338,11 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) 
       data: Str::borrowed(frame.d.get()),
       rest: [0; REST_WORDS],
    };
-   let mut store = STORE
+   let store = if frame.other { &OTHER_STORE } else { &STORE };
+   let mut store = store
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
    let result = (entry.handler)(&raw mut *store, &raw const event, std::ptr::null_mut());
    drop(store);
-   result.is(OK.0[0])
+   result.is(OK)
 }

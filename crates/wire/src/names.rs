@@ -14,10 +14,14 @@ pub enum Method {
    MediaPickerRelease,
    TimingSet,
    AppStateSetTheme,
+   KeyboardDismiss,
+   HapticsPerform,
+   UpdatesRestart,
+   WebFrameOpen,
 }
 
 impl Method {
-   pub const ALL: [Self; 9] = [
+   pub const ALL: [Self; 13] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -27,6 +31,10 @@ impl Method {
       Self::MediaPickerRelease,
       Self::TimingSet,
       Self::AppStateSetTheme,
+      Self::KeyboardDismiss,
+      Self::HapticsPerform,
+      Self::UpdatesRestart,
+      Self::WebFrameOpen,
    ];
 
    #[must_use]
@@ -41,6 +49,10 @@ impl Method {
          Self::MediaPickerRelease => "MediaPicker.release",
          Self::TimingSet => "Timing.set",
          Self::AppStateSetTheme => "AppState.setTheme",
+         Self::KeyboardDismiss => "Keyboard.dismiss",
+         Self::HapticsPerform => "Haptics.perform",
+         Self::UpdatesRestart => "Updates.restart",
+         Self::WebFrameOpen => "WebFrame.open",
       }
    }
 
@@ -59,10 +71,18 @@ pub enum Event {
    Read,
    Timer,
    Ws,
+   Appearance,
 }
 
 impl Event {
-   pub const ALL: [Self; 5] = [Self::Http, Self::Picked, Self::Read, Self::Timer, Self::Ws];
+   pub const ALL: [Self; 6] = [
+      Self::Http,
+      Self::Picked,
+      Self::Read,
+      Self::Timer,
+      Self::Ws,
+      Self::Appearance,
+   ];
 
    #[must_use]
    pub const fn name(self) -> &'static str {
@@ -72,6 +92,7 @@ impl Event {
          Self::Read => "@read",
          Self::Timer => "@timer",
          Self::Ws => "@ws",
+         Self::Appearance => "@appearance",
       }
    }
 }
@@ -87,12 +108,14 @@ pub enum Field {
    Status,
    Text,
    Kind,
+   Type,
    Max,
    Extensions,
    Files,
    Handle,
    Handles,
    Name,
+   Size,
    Denied,
    Delay,
    Dark,
@@ -101,10 +124,16 @@ pub enum Field {
    TextMuted,
    Ripple,
    Danger,
+   Background,
+   WindowBackground,
+   LightBarIcons,
+   StatusBarLight,
+   FrameScript,
+   FrameScriptOrigins,
 }
 
 impl Field {
-   pub const ALL: [Self; 22] = [
+   pub const ALL: [Self; 30] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -113,12 +142,14 @@ impl Field {
       Self::Status,
       Self::Text,
       Self::Kind,
+      Self::Type,
       Self::Max,
       Self::Extensions,
       Self::Files,
       Self::Handle,
       Self::Handles,
       Self::Name,
+      Self::Size,
       Self::Denied,
       Self::Delay,
       Self::Dark,
@@ -127,6 +158,12 @@ impl Field {
       Self::TextMuted,
       Self::Ripple,
       Self::Danger,
+      Self::Background,
+      Self::WindowBackground,
+      Self::LightBarIcons,
+      Self::StatusBarLight,
+      Self::FrameScript,
+      Self::FrameScriptOrigins,
    ];
 
    #[must_use]
@@ -140,12 +177,14 @@ impl Field {
          Self::Status => "status",
          Self::Text => "text",
          Self::Kind => "kind",
+         Self::Type => "type",
          Self::Max => "max",
          Self::Extensions => "extensions",
          Self::Files => "files",
          Self::Handle => "handle",
          Self::Handles => "handles",
          Self::Name => "name",
+         Self::Size => "size",
          Self::Denied => "denied",
          Self::Delay => "delay",
          Self::Dark => "dark",
@@ -154,6 +193,12 @@ impl Field {
          Self::TextMuted => "textMuted",
          Self::Ripple => "ripple",
          Self::Danger => "danger",
+         Self::Background => "background",
+         Self::WindowBackground => "windowBackground",
+         Self::LightBarIcons => "lightBarIcons",
+         Self::StatusBarLight => "statusBarLight",
+         Self::FrameScript => "frameScript",
+         Self::FrameScriptOrigins => "frameScriptOrigins",
       }
    }
 }
@@ -162,15 +207,17 @@ impl Field {
 #[derive(Clone, Copy)]
 pub enum Module {
    Haptics,
+   MediaPicker,
 }
 
 impl Module {
-   pub const ALL: [Self; 1] = [Self::Haptics];
+   pub const ALL: [Self; 2] = [Self::Haptics, Self::MediaPicker];
 
    #[must_use]
    pub const fn name(self) -> &'static str {
       match self {
          Self::Haptics => "Haptics",
+         Self::MediaPicker => "MediaPicker",
       }
    }
 }

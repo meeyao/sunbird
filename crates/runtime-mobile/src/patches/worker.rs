@@ -12,8 +12,10 @@ use std::sync::{
 };
 
 use phoenix_runtime::{
+   MenuTarget,
    PageEvent,
    js::Engine,
+   markup,
    store,
 };
 use phoenix_ui_mobile::{
@@ -48,8 +50,9 @@ use crate::{
       aids::message_id,
       banners,
       banners::BannerSpec,
-      double_tap,
       commands,
+      delete_confirm,
+      double_tap,
       emoji,
       menu::{
          Answer,
@@ -66,18 +69,25 @@ use crate::{
       pages::PageSection,
       patches,
       profile,
+      quiet_replies,
       targets::Target,
       tree,
       wasm,
+      wasm::Subject,
    },
 };
 
 pub enum Job {
    Refresh(Target),
+   ConfirmDelete(i32, Place),
+   /// Turns off the ping of the reply whose switch this is.
+   QuietReply(i32),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
-   Press(ContributionId, Place),
+   Press(ContributionId, Place, Option<u32>),
    Suggest,
+   /// Fits the message box to what is typed in it.
+   ArrangeComposer,
    Pick {
       input: i32,
       name:  String,
@@ -87,6 +97,12 @@ pub enum Job {
       text:  String,
       frame: Vec<u8>,
    },
+   /// The requested channel, text to append, and where to report success.
+   InsertComposer(
+      Option<phoenix_runtime::ComposerTarget>,
+      String,
+      mpsc::SyncSender<bool>,
+   ),
    /// Open a plugin's profile tab on `pager`.
    Select {
       pager:        i32,
@@ -124,11 +140,11 @@ pub enum Job {
       items:  Vec<MenuItem>,
       answer: Answer,
    },
-   /// Press wasm action `action` on `message` with its child row `child`.
+   /// Press wasm action `action` on `on` with its child row `child`.
    ActionChild {
-      action:  u64,
-      child:   u32,
-      message: String,
+      action: u64,
+      child:  u32,
+      on:     Subject,
    },
    /// Close menu `menu`, answering `index`.
    CloseMenu {
@@ -166,6 +182,7 @@ pub enum Job {
    },
    /// Reconcile `hidden: true` across live nodes matching `self.hidden`.
    RefreshHidden,
+   ReleaseSelection(Vec<Value>),
    /// A press on custom emoji `id` in the picker, held for the `onEmojiPick`
    /// handlers.
    Emoji {
@@ -218,6 +235,11 @@ pub enum Job {
    },
    /// Unmount a raw JS-built subtree.
    Unmount(u32),
+   /// Redraw a raw JS-built subtree in place.
+   Remount {
+      id:   u32,
+      node: MountNode,
+   },
    /// Run callback `callback` for raw JS mount `mount`.
    MountCallback {
       mount:    u32,
@@ -250,17 +272,44 @@ pub fn take_jobs() -> Option<Receiver<Job>> {
       .take()
 }
 
+#[cfg(not(test))]
 pub fn queue(job: Job) {
-   if WORKER.sender.send(job).is_err() {
+   let _ = try_queue(job);
+}
+
+#[cfg(test)]
+thread_local! {
+   static QUEUED: std::cell::RefCell<Vec<Job>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `job` for the test on this thread to read with [`queued`].
+#[cfg(test)]
+pub fn queue(job: Job) {
+   QUEUED.with_borrow_mut(|jobs| jobs.push(job));
+}
+
+/// The jobs this thread's test queued since it last asked.
+#[cfg(test)]
+pub fn queued() -> Vec<Job> {
+   QUEUED.with_borrow_mut(std::mem::take)
+}
+
+/// [`queue`], returning whether the worker took the job.
+pub fn try_queue(job: Job) -> bool {
+   let sent = WORKER.sender.send(job).is_ok();
+   if !sent {
       log::warn!("patches: the worker is gone");
    }
+   sent
 }
 
 /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
 /// The engine and the patch state are never held together.
 pub fn run(job: Job) -> Vec<Op> {
    match job {
-      Job::Refresh(target) => patches().redraw(target),
+      Job::Refresh(target) => patches().refreshed(target),
+      Job::ConfirmDelete(id, on) => delete_confirm::answer(id, on),
+      Job::QuietReply(switch) => quiet_replies::press(switch),
       Job::Select {
          pager,
          contribution,
@@ -271,11 +320,7 @@ pub fn run(job: Job) -> Vec<Op> {
          contribution,
          height,
       } => patches().page_height(pager, contribution, height),
-      Job::Send {
-         contribution,
-         place,
-         index,
-      } => profile::send(contribution, &place, index),
+      Job::Send { contribution, place, index } => profile::send(contribution, &place, index),
       Job::Menu {
          title,
          body,
@@ -283,19 +328,15 @@ pub fn run(job: Job) -> Vec<Op> {
          answer,
       } => patches().open_menu(title.as_deref(), body.as_ref(), items, answer),
       Job::CloseMenu { menu, index } => patches().close_menu(menu, index),
-      Job::ActionChild {
-         action,
-         child,
-         message,
-      } => {
-         phoenix_runtime::wasm_action_press(action, Some(child), &message);
+      Job::ActionChild { action, child, on } => {
+         on.press(action, Some(child));
          Vec::new()
       },
       Job::OpenPage {
          id,
          title,
          sections,
-      } => patches().open_page(id, &title, sections),
+      } => pages::open_sections(id, &title, sections),
       Job::OpenTree { id, title, root } => pages::open(id, &title, root),
       Job::ReplaceTree { id, root } => patches().replace_tree(id, root),
       Job::TreeEvent { page, event } => {
@@ -304,7 +345,11 @@ pub fn run(job: Job) -> Vec<Op> {
       },
       Job::ClosePage(id) => pages::close(id),
       Job::PagePress { page, index } => callback(|engine| page_press(engine, page, index)),
-      Job::RefreshHidden => patches().reconcile_hidden(),
+      Job::RefreshHidden => patches().refresh_hidden(),
+      Job::ReleaseSelection(handles) => {
+         crate::picker::release(handles);
+         Vec::new()
+      },
       Job::Block {
          contribution,
          place,
@@ -316,10 +361,12 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
       },
-      Job::Press(contribution, place) => press(contribution, &place),
+      Job::Press(contribution, place, piece) => press(contribution, &place, piece),
       Job::Suggest => patches().suggested(),
+      Job::ArrangeComposer => patches().arrange_composer(),
       Job::Pick { input, name } => patches().pick(input, &name),
       Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
+      Job::InsertComposer(to, text, answer) => commands::insert_composer(to, &text, &answer),
       Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
       Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
       Job::RefreshPropPatches => patches().refresh_list_patches(),
@@ -353,6 +400,7 @@ pub fn run(job: Job) -> Vec<Op> {
          node,
       } => patches().open_mount(id, parent, before, node),
       Job::Unmount(id) => mount::close(id),
+      Job::Remount { id, node } => mount::redrawn(id, node),
       Job::MountCallback {
          mount,
          callback: id,
@@ -375,14 +423,26 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
 }
 
 /// Runs `contribution`'s press in the engine that owns it.
-fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
+fn press(contribution: ContributionId, place: &Place, piece: Option<u32>) -> Vec<Op> {
    let context = press_context(place);
-   if wasm::press(contribution, context.message.as_deref()) {
+   if wasm::press(contribution, piece, subject(place, &context)) {
       return Vec::new();
    }
    callback(|engine| {
       ui_press(engine, contribution, &context);
    })
+}
+
+/// What a menu at `place` is on.
+fn subject(place: &Place, context: &UiContext) -> Option<Subject> {
+   match place {
+      Place::Channel(id) => Some(Subject::Menu(MenuTarget::Channel, id.parse().ok()?)),
+      Place::Guild(id) => {
+         let id = id.clone().or_else(open_guild)?;
+         Some(Subject::Menu(MenuTarget::Guild, id.parse().ok()?))
+      },
+      _ => context.message.clone().map(Subject::Message),
+   }
 }
 
 fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
@@ -402,15 +462,31 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
    }
    // A message action's `visible` decides on the message, so it gets the
    // same context as the press.
-   let context = if target == Some(Target::Action) {
+   let action = matches!(
+      target,
+      Some(
+         Target::Action
+            | Target::ActionTop
+            | Target::ChannelAction
+            | Target::ChannelActionTop
+            | Target::ServerAction
+      )
+   );
+   let context = if action {
       press_context(&place)
    } else {
+      let message_id = match &place {
+         Place::Message(id) => Some(id.clone()),
+         // A message without text whose row names it nowhere.
+         Place::MessageNear { .. } => press_context(&place).message_id,
+         _ => None,
+      };
+      // Read apart: a guard held in the literal below would lock out
+      // `press_context`, which takes it too.
+      let channel_id = patches().channel.clone();
       UiContext {
-         channel_id:      patches().channel.clone(),
-         message_id:      match &place {
-            Place::Message(id) => Some(id.clone()),
-            _ => None,
-         },
+         channel_id,
+         message_id,
          user_id:         match &place {
             Place::User(id) => id.clone(),
             _ => None,
@@ -420,10 +496,15 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
       }
    };
    let owned = match &place {
-      _ if target == Some(Target::Action) => {
-         wasm::visible(contribution, context.message.as_deref())
-      },
+      _ if action => wasm::visible(contribution, subject(&place, &context)),
+      _ if target == Some(Target::Status) => wasm::visible(contribution, None),
       Place::Message(id) | Place::User(Some(id)) => wasm::render(contribution, id),
+      Place::MessageNear { .. } => {
+         let Some(id) = &context.message_id else {
+            return patches().evaluated(contribution, place, Outcome::Text(None));
+         };
+         wasm::render(contribution, id)
+      },
       _ => None,
    };
    let outcome = owned.or_else(|| {
@@ -439,20 +520,32 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
 /// is about, or draws nothing when there is none, like in a group DM.
 fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
    let known = patches().users.get(&place).cloned();
-   let user = known.unwrap_or_else(|| {
+   let user = if let Some(user) = known {
+      user
+   } else {
       let user = match &place {
          Place::User(user) => user.clone(),
          Place::Message(message) => message_author(message),
-         Place::Channel(channel) => dm_recipient(channel),
-         Place::MessageNear { .. } | Place::Screen => None,
+         Place::Channel(channel) => {
+            match dm_recipient(channel) {
+               Recipient::One(user) => Some(user),
+               Recipient::Nobody => None,
+               // Left out of `users`, so the next redraw looks again.
+               Recipient::Uncached => {
+                  return patches().evaluated(contribution, place, Outcome::Text(None));
+               },
+            }
+         },
+         Place::MessageNear { .. } | Place::Guild(_) | Place::Screen => None,
       };
       let mut state = patches();
       if state.users.len() >= RESULTS_CAP {
          state.users.clear();
       }
       state.users.insert(place.clone(), user.clone());
+      drop(state);
       user
-   });
+   };
    let Some(user) = user else {
       return patches().evaluated(contribution, place, Outcome::Text(None));
    };
@@ -496,34 +589,63 @@ struct Author {
    id: Snowflake,
 }
 
-/// Whether cached `message` has no text and follows `previous` by the same
-/// author, which is when Phoenix's row for it shows no message id. A row count
-/// that disagrees with the cache then finds no message instead of a wrong one.
+/// Whether cached `message` is drawn without text and follows `previous` by the
+/// same author, which is when Phoenix's row for it shows no message id. A row
+/// count that disagrees with the cache then finds no message instead of a wrong
+/// one.
 fn grouped_without_text(message: &str, previous: &str) -> bool {
    #[derive(Deserialize)]
    struct Message {
       author:  Author,
       #[serde(default)]
       content: String,
+      #[serde(default)]
+      embeds:  Vec<Embed>,
+   }
+   #[derive(Deserialize)]
+   struct Embed {
+      r#type: Option<String>,
    }
    let parse = |json| serde_json::from_str::<Message>(json).ok();
    let (Some(message), Some(previous)) = (parse(message), parse(previous)) else {
       return false;
    };
-   message.content.is_empty() && String::from(message.author.id) == String::from(previous.author.id)
+   // Phoenix draws a picture or GIF in place of the link it is a preview of.
+   let drawn_as_picture = || {
+      matches!(
+         message.embeds.as_slice(),
+         [Embed { r#type: Some(kind) }] if matches!(kind.as_str(), "image" | "gifv")
+      ) && markup::is_link(&message.content)
+   };
+   (message.content.is_empty() || drawn_as_picture())
+      && String::from(message.author.id) == String::from(previous.author.id)
 }
 
-/// The one recipient of DM `channel` in Phoenix's cache, kept under the empty
+/// Whom a DM channel is with.
+enum Recipient {
+   /// The one user of a DM.
+   One(String),
+   /// A group DM, or a channel that names no single user.
+   Nobody,
+   /// Not in Phoenix's cache yet.
+   Uncached,
+}
+
+/// The recipient of DM `channel` in Phoenix's cache, kept under the empty
 /// guild.
-fn dm_recipient(channel: &str) -> Option<String> {
+fn dm_recipient(channel: &str) -> Recipient {
    #[derive(Deserialize)]
    struct Channel {
       r#type:        u8,
       recipient_ids: Vec<Snowflake>,
    }
-   let channel = cached::<Channel>("channels", format!("{:0>20}:{channel:0>20}", 0))?;
-   let [user] = <[Snowflake; 1]>::try_from(channel.recipient_ids).ok()?;
-   (channel.r#type == 1).then(|| user.into())
+   let Some(channel) = cached::<Channel>("channels", format!("{:0>20}:{channel:0>20}", 0)) else {
+      return Recipient::Uncached;
+   };
+   match <[Snowflake; 1]>::try_from(channel.recipient_ids) {
+      Ok([user]) if channel.r#type == 1 => Recipient::One(user.into()),
+      _ => Recipient::Nobody,
+   }
 }
 
 fn view_event(
@@ -537,6 +659,10 @@ fn view_event(
    let context = message_id.map(|id| press_context(&Place::Message(id.to_owned())));
    let message = context.as_ref().and_then(|context| context.message.as_deref());
    if message.is_some_and(|message| double_tap::tapped(node, event, payload, message)) {
+      return Vec::new();
+   }
+   // A click a plugin took is kept from Discord, which the held frame is.
+   if frame.is_some() && message.is_some_and(|message| double_tap::clicked(event, message)) {
       return Vec::new();
    }
    let consumed = phoenix_runtime::engine().is_some_and(|engine| {
@@ -589,11 +715,25 @@ struct Me {
 #[derive(Deserialize)]
 struct Selected {
    channel_id: Snowflake,
+   guild_id:   Option<Snowflake>,
+}
+
+/// The open server, or `None` in DMs.
+pub fn open_guild() -> Option<String> {
+   let database = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
+   let selected = store::meta(&database, "selected").ok().flatten()?;
+   let selected = serde_json::from_str::<Selected>(&selected).ok()?;
+   selected.guild_id.map(Into::into)
 }
 
 /// `ctx` for a press: the open channel, and the message when there is one.
 /// It reads Phoenix's cache, so it runs on the worker.
 pub fn press_context(place: &Place) -> UiContext {
+   #[derive(serde::Deserialize)]
+   struct Fetched {
+      channel_id: String,
+   }
+
    let database =
       phoenix_runtime::state().and_then(|state| store::database(&state.files_dir()).ok());
    let rows = |sql: &str, args: &[String]| {
@@ -609,7 +749,18 @@ pub fn press_context(place: &Place) -> UiContext {
       let text = |column| found.as_ref()?.first(column)?.text();
       let channel =
          text("k").and_then(|key| Some(key.split(':').next()?.trim_start_matches('0').to_owned()));
-      (channel, text("v").map(str::to_owned))
+      let stored = (channel, text("v").map(str::to_owned));
+      if stored.1.is_some() {
+         return stored;
+      }
+      // One the user scrolled up to, which the cache does not store.
+      let Some(fetched) = id.parse().ok().and_then(crate::history::message) else {
+         return stored;
+      };
+      let channel = serde_json::from_str::<Fetched>(&fetched)
+         .ok()
+         .map(|message| message.channel_id);
+      (channel, Some(fetched.to_string()))
    };
 
    // The list keeps no id on some rows; keys sort like ids, all padded to 20.
@@ -691,5 +842,55 @@ impl Patches {
          .filter_map(|id| message_id(self.mirror.accessibility_id(*id)?))
          .max_by_key(|id| (id.len(), *id))
          .map(str::to_owned)
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use serde_json::json;
+
+   use super::grouped_without_text;
+
+   const LINK: &str = "https://example.com/a.png";
+
+   fn message(content: &str, embeds: &[&str]) -> String {
+      let embeds = embeds
+         .iter()
+         .map(|kind| json!({ "type": kind }))
+         .collect::<Vec<_>>();
+      json!({ "author": { "id": "7" }, "content": content, "embeds": embeds }).to_string()
+   }
+
+   fn grouped(content: &str, embeds: &[&str]) -> bool {
+      grouped_without_text(&message(content, embeds), &message("hola", &[]))
+   }
+
+   #[test]
+   fn a_link_drawn_as_its_picture_leaves_the_row_without_text() {
+      assert!(grouped("", &[]));
+      for link in [
+         LINK.to_owned(),
+         format!("[a.png]({LINK})"),
+         format!("[\u{2065}]({LINK})"),
+      ] {
+         assert!(grouped(&link, &["image"]), "{link}");
+         assert!(grouped(&link, &["gifv"]), "{link}");
+         assert!(!grouped(&link, &[]), "{link} has no preview yet");
+         assert!(!grouped(&link, &["video"]), "a player keeps {link} over it");
+         assert!(!grouped(&link, &["image", "image"]), "{link}");
+      }
+   }
+
+   #[test]
+   fn text_beside_a_link_stays_on_the_row() {
+      assert!(!grouped("hola", &["image"]));
+      assert!(!grouped(&format!("hola {LINK}"), &["image"]));
+   }
+
+   #[test]
+   fn a_message_after_another_author_has_a_header() {
+      let other = json!({ "author": { "id": "8" }, "content": "hola" }).to_string();
+      assert!(!grouped_without_text(&message("", &[]), &other));
+      assert!(!grouped_without_text(&message(LINK, &["image"]), &other));
    }
 }

@@ -26,11 +26,10 @@ use std::{
 };
 
 use phoenix_runtime::{
-   Chosen,
-   Control,
+   DecorationHit,
+   plugin_list::matches_query,
    update::{
       self,
-      Catalog,
       Listed,
    },
 };
@@ -42,24 +41,29 @@ use phoenix_sigs::{
       gpui_layout::{
          GpuiLayout,
          StyleOffsets,
+         TextLine,
       },
       select,
       svg::{
          SvgBuilders,
          svg_builders,
       },
+      modal::ListenerPush,
+      vec_push::VecPush,
    },
 };
 
-use crate::{
-   modal::{
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
-      SettingField,
-   },
-   sret_wrap,
-};
+mod catalog;
+mod chrome;
+mod general;
+pub mod hosted;
+mod markup;
+mod page;
+pub mod plugin_page;
+mod plugins;
+mod themes;
+
+use crate::sret_wrap;
 
 /// `gpui::SharedString` (24 bytes): tag `0x18` is `Static(&'static str)` and
 /// `0x19` is `Arc<str>`, the `ArcInner` at `ptr` with the bytes at `+0x10`.
@@ -85,6 +89,26 @@ impl SharedString {
          _pad: [0; 7],
          ptr:  s.as_ptr(),
          len:  s.len(),
+      }
+   }
+
+   /// Where the text of the `SharedString` at `at` lies, read without
+   /// touching the text: inline after its tag, a static's own, or an
+   /// `Arc<str>`'s after its two counts. `None` for a tag no `SharedString`
+   /// has, or a null or misaligned pointer.
+   ///
+   /// # Safety
+   /// `at` is readable for a `SharedString`'s 24 bytes, aligned or not.
+   pub unsafe fn text_at(at: *const u8) -> Option<(*const u8, usize)> {
+      // SAFETY: the caller's 24 readable bytes; a copy owns nothing to drop.
+      let string = unsafe { at.cast::<Self>().read_unaligned() };
+      match string.tag {
+         len @ 0..Self::STATIC => Some((at.wrapping_add(1), len.into())),
+         Self::STATIC if !string.ptr.is_null() => Some((string.ptr, string.len)),
+         Self::ARC if !string.ptr.is_null() && string.ptr.addr().is_multiple_of(8) => {
+            Some((string.ptr.wrapping_add(16), string.len))
+         },
+         _ => None,
       }
    }
 
@@ -121,6 +145,15 @@ static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> =
 
 pub fn intern_str(s: &str) -> &'static str {
    intern(s)
+}
+
+/// Whether `len` bytes at `ptr` are a string [`intern_str`] gave out.
+pub fn interned(ptr: *const u8, len: usize) -> bool {
+   INTERNED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .any(|text| text.as_ptr() == ptr && text.len() == len)
 }
 
 fn intern(s: &str) -> &'static str {
@@ -171,12 +204,129 @@ impl<const N: usize> Scratch<N> {
    }
 }
 
+type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8);
+type GrowFn = unsafe extern "C" fn(*mut c_void);
+
+/// Appends to one of Discord's `Vec<T>`s the way its builder does.
+#[derive(Clone, Copy)]
+pub enum VecPusher {
+   Function(PushFn),
+   Inline { grow: GrowFn, size: usize },
+}
+
+impl VecPusher {
+   /// # Safety
+   ///
+   /// `found` was located in the running image.
+   pub unsafe fn new(found: VecPush) -> Self {
+      // SAFETY: the caller's; both are functions of these ABIs in the image.
+      unsafe {
+         match found {
+            VecPush::Function { push, .. } => {
+               Self::Function(std::mem::transmute::<usize, PushFn>(push))
+            },
+            VecPush::Inline { grow, size } => {
+               Self::Inline {
+                  grow: std::mem::transmute::<usize, GrowFn>(grow),
+                  size,
+               }
+            },
+         }
+      }
+   }
+
+   /// Moves the item at `item` onto the end of `vec`.
+   ///
+   /// # Safety
+   ///
+   /// `vec` is a live `Vec` of the located push's items, and `item` holds one.
+   pub unsafe fn push(self, vec: *mut c_void, item: *mut u8) {
+      match self {
+         // SAFETY: the caller's.
+         Self::Function(push) => unsafe { push(vec, item) },
+         Self::Inline { grow, size } => {
+            let raw = vec.cast::<crate::discord::RawVec>();
+            // SAFETY: `vec` is a live `[cap, ptr, len]` `Vec` of `size`-byte
+            // items, and after `grow_one` it has room past `len`.
+            unsafe {
+               if (*raw).len == (*raw).cap {
+                  grow(vec);
+               }
+               ptr::copy_nonoverlapping(item, (*raw).ptr.add((*raw).len * size), size);
+               (*raw).len += 1;
+            }
+         },
+      }
+   }
+}
+
+type ListenerPushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
+
+/// Appends the boxed listener `(data, vtable)` to one of an `Interactivity`'s
+/// `Vec<Box<dyn ..>>`s the way Discord's own listener setters do.
+///
+/// # Safety
+///
+/// `push` was located in the running image for this kind of `Vec`, `vec` is
+/// one live, and `vtable` takes `data` as its `self`.
+pub unsafe fn push_listener(
+   push: ListenerPush,
+   vec: *mut c_void,
+   data: *mut u8,
+   vtable: *const RcFnVtbl,
+) {
+   match push {
+      // SAFETY: the caller's; `push(vec, data, vtable)` moves the box in.
+      ListenerPush::Call(push) => unsafe {
+         std::mem::transmute::<usize, ListenerPushFn>(push)(vec, data, vtable);
+      },
+      ListenerPush::Grow(grow) => {
+         let mut boxed = [data as usize, vtable as usize];
+         // SAFETY: the caller's; the `Vec` holds two-word boxes and `grow`
+         // is its `grow_one`.
+         unsafe {
+            VecPusher::new(VecPush::Inline {
+               grow,
+               size: size_of_val(&boxed),
+            })
+            .push(vec, boxed.as_mut_ptr().cast());
+         }
+      },
+   }
+}
+
+/// Whether `vec` reads as the `Vec` of two-word boxes a push extends: no more
+/// items than room, a capacity whose bytes fit an allocation, and a buffer
+/// aligned for them (dangling while it holds none). A push past a capacity it
+/// trusts writes outside the buffer.
+pub fn holds_listeners(vec: *const u8) -> bool {
+   // SAFETY: `vec` points into the live `Interactivity` the caller read it
+   // from, at a `[cap, ptr, len]` the locator found there.
+   let held = unsafe { vec.cast::<crate::discord::RawVec>().read_unaligned() };
+   held.len <= held.cap
+      && held
+         .cap
+         .checked_mul(2 * size_of::<usize>())
+         .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+      && !held.ptr.is_null()
+      && held.ptr.addr().is_multiple_of(align_of::<usize>())
+}
+
 pub type RawDiv = Scratch<{ layout::DIV_CAP }>;
 type RawSwitch = Scratch<{ layout::SCRATCH_CAP }>;
+/// A GPUI `ElementId`, 0x28 bytes, padded to [`Scratch`]'s alignment.
+pub type ElementIdBuf = Scratch<0x30>;
 pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 
 #[repr(C, align(8))]
 pub struct RawAnyElement([u8; layout::ANY_ELEMENT]);
+
+#[cfg(arm64_desktop)]
+impl RawAnyElement {
+   pub const fn zeroed() -> Self {
+      Self([0; layout::ANY_ELEMENT])
+   }
+}
 
 #[repr(C)]
 pub struct RcInner {
@@ -264,6 +414,13 @@ pub enum BtnSize {
 /// `h_full`) in GPUI's `StyleRefinement`.
 pub const W_FULL: u64 = 0x3F80_0000_0000_0002;
 
+/// Encodes `Some(Length::Auto)`.
+pub const LENGTH_AUTO: u64 = 0xFFFF_FFFF;
+
+/// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
+/// None }`.
+pub const DISPLAY_NONE: u8 = 3;
+
 /// Encodes `Some(AbsoluteLength::Pixels(px))` in GPUI's `StyleRefinement`.
 pub fn gpui_px(px: f32) -> u64 {
    u64::from(px.to_bits()) << 32
@@ -275,6 +432,18 @@ pub fn gpui_rems(rems: f32) -> u64 {
    (u64::from(rems.to_bits()) << 32) | 1
 }
 
+/// `px` at Discord's 100% zoom, where a rem is 16px, as rems that follow the
+/// zoom like Discord's own message text.
+pub fn zoomed(px: f32) -> u64 {
+   gpui_rems(px / 16.0)
+}
+
+/// `px` at Discord's zoom alone. Outside its settings pages, rems carry the
+/// chat font size too, which its own dialogs and server list leave out.
+pub fn at_zoom(px: f32) -> u64 {
+   gpui_px(crate::headers::zoom_px(px))
+}
+
 /// Encodes `Some(Length::Definite(DefiniteLength::Fraction(f)))`, a share of
 /// the parent like [`W_FULL`].
 pub fn fraction(f: f32) -> u64 {
@@ -282,7 +451,9 @@ pub fn fraction(f: f32) -> u64 {
 }
 
 /// `CursorStyle::PointingHand`.
-const CURSOR_POINTING_HAND: u8 = 5;
+pub const CURSOR_POINTING_HAND: u8 = 5;
+/// `Position::Absolute`.
+pub const POSITION_ABSOLUTE: u8 = 1;
 
 /// A press on a plain element made clickable by [`Builder::clickable`]. It is
 /// zero-sized, so the action's id plus one rides in its data pointer, which
@@ -306,7 +477,7 @@ unsafe fn element_press(
          && let Some(action) = lookup_action((data as u64).wrapping_sub(1))
       {
          run(action, window.cast_mut().cast(), app.cast());
-         crate::modal::force_redraw();
+         crate::settings::refresh();
       }
    });
 }
@@ -332,7 +503,7 @@ type ActionRowFn = unsafe extern "C" fn(
    *mut RawButton,
 ) -> *mut RawDiv;
 /// Discord's `alloc_or_oom(align: usize, size: usize) -> *mut u8`.
-type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+pub type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
 #[cfg(x86_desktop)]
 type StyleDefaultFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 
@@ -377,27 +548,46 @@ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
    Plugins,
+   Themes,
    Catalog,
    General,
    Updater,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 4] = [Self::General, Self::Plugins, Self::Catalog, Self::Updater];
+   pub(crate) const ALL: [Self; 5] = [
+      Self::General,
+      Self::Plugins,
+      Self::Themes,
+      Self::Catalog,
+      Self::Updater,
+   ];
 
    pub(crate) const fn title(self) -> &'static str {
       match self {
          Self::General => "Sunbird",
          Self::Plugins => "Plugins",
+         Self::Themes => "Themes",
          Self::Catalog => "Plugin Catalog",
          Self::Updater => "Updater",
       }
+   }
+
+   /// Safe mode leaves the saved theme off for this session.
+   pub(crate) fn shown(self) -> bool {
+      self != Self::Themes || !phoenix_runtime::safe_mode()
+   }
+
+   /// The tab, or General in place of one that is hidden.
+   fn or_general(self) -> Self {
+      if self.shown() { self } else { Self::General }
    }
 
    pub(crate) const fn id(self) -> &'static str {
       match self {
          Self::General => "sunbird-settings",
          Self::Plugins => "sunbird-plugins",
+         Self::Themes => "sunbird-themes",
          Self::Catalog => "sunbird-catalog",
          Self::Updater => "sunbird-updater",
       }
@@ -405,7 +595,11 @@ impl Tab {
 }
 
 pub fn selected_tab() -> Tab {
-   UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab
+   UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .tab
+      .or_general()
 }
 
 pub fn select_tab(tab: Tab) {
@@ -426,6 +620,20 @@ struct UiState {
    filter_open:         bool,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
+   catalog_installed:   Installed,
+   #[cfg(any(windows, target_os = "linux"))]
+   manifest_open:       bool,
+}
+
+/// The release this build belongs to. `update::VERSION` is the build stamp
+/// the site compares, which reads as noise in the header.
+const RELEASE: &str = env!("CARGO_PKG_VERSION");
+
+/// Whether the catalog lists the plugins that are already installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Installed {
+   Shown,
+   Hidden,
 }
 
 /// The catalog's plugins by desktop support.
@@ -444,11 +652,24 @@ impl Default for UiState {
          filter_open:         false,
          catalog_filter:      None,
          catalog_filter_open: false,
+         catalog_installed:   Installed::Shown,
+         #[cfg(any(windows, target_os = "linux"))]
+         manifest_open:       false,
       }
    }
 }
 
 static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
+
+/// Turns every plugin in `names` this platform can run on or off.
+fn set_plugins(names: &[String], on: bool) {
+   for plugin in phoenix_runtime::plugins() {
+      if names.contains(&plugin.name) && plugin.state.supported() && plugin.state.is_on() != on {
+         phoenix_runtime::set_enabled(&plugin.name, on);
+      }
+   }
+   crate::modal::force_redraw();
+}
 
 #[derive(Clone)]
 enum Action {
@@ -457,35 +678,84 @@ enum Action {
    ToggleFilterMenu,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
+   /// The catalog's Hide Installed tick box, with what a press sets.
+   SetCatalogInstalled(Installed),
    OpenPlugin(String),
    ToggleStaff,
+   ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
+   SetTrayIcon,
+   SetWideComposer,
+   SetThemeUpdates,
+   /// The Prerelease Channel switch, which `channel_gate` may hold back.
+   SetPrerelease,
+   ChannelStep(ChannelStep),
    ReloadAll,
+   /// Enable All or Disable All, with the names of the plugins listed.
+   SetPlugins(Arc<[String]>, bool),
    OpenDevTools,
    JoinServer,
    CheckUpdates,
    ApplyUpdates,
-   #[cfg(windows)]
+   RestartSunbird,
+   RestartWithoutPlugins,
+   /// Asks for a PNG to show as the app's icon.
+   ChooseAppIcon,
+   /// Goes back to the install's own icon, or to Discord's.
+   ResetAppIcon(crate::config::AppIcon),
+   #[cfg(any(windows, target_os = "linux"))]
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
    TogglePlugin(String),
    EditPluginCode(String),
    OpenInstallUrl,
    InstallFromFile,
-   UninstallPlugin(String),
+   ExportPlugins,
+   ImportPlugins,
    InstallCatalog(String),
+   /// A plugin a repository lists: the repository's index URL and the name.
+   InstallFromRepo(String, String),
+   AddRepository,
+   RemoveRepository(String),
+   ToggleTheme(String),
+   ImportThemeFile,
+   ImportThemeUrl,
+   DeleteTheme(String),
+   /// Opens a theme's file in the system's text editor.
+   EditTheme(String),
+   /// Opens a theme's `@param` settings.
+   ThemeSettings(String),
+   ToggleIconPack(String),
+   /// Opens an icon pack's settings.
+   OpenIconPack(String),
+   /// Uninstalls an icon pack.
+   DeleteIconPack(String),
+   OpenThemesFolder,
+   OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
    Choose(Vec<Self>),
 }
 
+/// What the channel switch's prompt buttons do.
+#[derive(Clone, Copy)]
+enum ChannelStep {
+   Download,
+   Cancel,
+}
+
 /// What the Discord row's button does.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone, Copy)]
 enum DiscordStep {
    Check,
    Download,
    Cancel,
    Restart,
+   RefreshManifests,
+   SelectManifest(usize),
+   ToggleManifestMenu,
+   InstallSelected,
+   CustomManifest,
 }
 
 static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -525,13 +795,64 @@ unsafe fn switch_callback(
       };
       match action {
          Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
+         Action::ToggleDeveloperMode => {
+            if on {
+               general::confirm_developer_mode();
+            } else {
+               crate::config::update(|config| config.developer_mode = false);
+               std::thread::spawn(crate::config::save_or_report);
+               log::info!("sunbird developer mode disabled");
+            }
+            crate::settings::refresh();
+         },
          Action::SetStartupSetting(set) => {
             crate::config::update(|config| set(config, on));
             // The login entry is the registry or a file, so it is written off
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
+            // The channel switch shows a restart row once it differs.
+            crate::settings::refresh();
+         },
+         Action::SetThemeUpdates => {
+            crate::config::update(|config| config.update_themes = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::settings::refresh();
+         },
+         Action::SetWideComposer => {
+            crate::config::update(|config| config.wide_composer = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::composer::room::refresh();
+            crate::settings::refresh();
+         },
+         Action::SetTrayIcon => {
+            crate::config::update(|config| config.tray_icon = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            phoenix_ui_desktop::set_tray_icon(on);
+            crate::settings::refresh();
+         },
+         Action::SetPrerelease => {
+            crate::channel_gate::request(if on {
+               phoenix_runtime::update::Channel::Prerelease
+            } else {
+               phoenix_runtime::update::Channel::Stable
+            });
+            // Redrawn either way, so a held-back switch shows off again.
+            crate::settings::refresh();
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
+         Action::ToggleTheme(file) => themes::toggle(file, on),
+         Action::ToggleIconPack(folder) => themes::toggle_icon_pack(folder, on),
+         Action::SetCatalogInstalled(_) => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .catalog_installed = if on {
+               Installed::Hidden
+            } else {
+               Installed::Shown
+            };
+            crate::settings::refresh();
+         },
          _ => {},
       }
    });
@@ -583,11 +904,13 @@ unsafe extern "C" fn button_callback(
 /// Runs a pressed button's or element's action. `window` and `app` are the
 /// live GPUI handles from the callback; actions that do not open a page or
 /// touch GPUI pass null for both.
+#[expect(clippy::too_many_lines, reason = "one arm per action")]
 fn run(action: Action, window: *mut c_void, app: *mut c_void) {
    let _ = std::panic::catch_unwind(move || {
       match action {
          Action::SetTab(tab) => {
             select_tab(tab);
+            crate::settings::back_to_top();
          },
          Action::SetFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -607,27 +930,48 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter_open = !ui.catalog_filter_open;
          },
-         Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
+         Action::SetCatalogInstalled(installed) => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .catalog_installed = installed;
+         },
+         Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
+         Action::SetPlugins(names, on) => set_plugins(&names, on),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
-            if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
+            if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
                log::warn!("sunbird: open invite: {err}");
             }
          },
+         Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
+         Action::ChannelStep(ChannelStep::Cancel) => crate::channel_gate::cancel(),
          Action::CheckUpdates => update::check_now(),
-         Action::ApplyUpdates => update::apply(),
-         #[cfg(windows)]
-         Action::DiscordUpdate(step) => {
-            use crate::discord_update as discord;
-            match step {
-               DiscordStep::Check => discord::check(),
-               DiscordStep::Download => discord::download(),
-               DiscordStep::Cancel => discord::cancel(),
-               DiscordStep::Restart => discord::restart(),
+         Action::ApplyUpdates => {
+            crate::notices::dismiss_update();
+            update::apply();
+         },
+         Action::RestartSunbird => crate::restart_after_update(),
+         // Restarting exits the process, so it runs off Discord's UI thread.
+         Action::RestartWithoutPlugins => {
+            std::thread::spawn(crate::safe_mode::restart_without_plugins);
+         },
+         Action::ChooseAppIcon => crate::app_icon::choose(),
+         Action::ResetAppIcon(to) => crate::app_icon::reset(to),
+         #[cfg(any(windows, target_os = "linux"))]
+         Action::DiscordUpdate(step) => general::run_discord_step(step),
+         Action::RefreshCatalog => {
+            update::fetch_catalog();
+            phoenix_runtime::repos::fetch_all(true);
+         },
+         Action::AddRepository => open_add_repository(),
+         Action::RemoveRepository(url) => {
+            if let Err(err) = phoenix_runtime::repos::remove(&url) {
+               log::warn!("sunbird settings: remove repository {url}: {err}");
+               phoenix_ui_desktop::toast(&format!("Could not remove repository: {err}"));
             }
          },
-         Action::RefreshCatalog => update::fetch_catalog(),
          Action::EditPluginCode(name) => {
             let Some(source) = phoenix_runtime::source(&name) else {
                phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
@@ -640,14 +984,14 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::InstallFromFile => {
             std::thread::spawn(|| {
-               let Some((file_name, bytes)) = phoenix_ui_desktop::pick_js_file() else {
+               let Some((file_name, bytes)) = phoenix_ui_desktop::pick_plugin_file() else {
                   return;
                };
                match phoenix_runtime::install_file(&file_name, bytes) {
                   Ok(installed) => {
                      log::info!("sunbird settings: {installed} from {file_name}");
                      phoenix_ui_desktop::toast(&installed.to_string());
-                     crate::modal::force_redraw();
+                     crate::settings::refresh();
                   },
                   Err(err) => {
                      log::warn!("sunbird settings: install file {file_name}: {err}");
@@ -656,28 +1000,116 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
-         Action::UninstallPlugin(name) => {
-            if let Err(err) = phoenix_runtime::uninstall(&name) {
-               log::warn!("sunbird settings: uninstall {name}: {err}");
-            }
+         Action::ExportPlugins => plugins::export_list(),
+         Action::ImportPlugins => {
+            std::thread::spawn(plugins::import_list);
          },
+         Action::ImportThemeFile => themes::import_file(),
+         Action::ImportThemeUrl => themes::import_url(),
+         Action::DeleteTheme(file) => themes::confirm_delete(&file),
+         Action::EditTheme(file) => themes::edit(&file),
+         Action::ThemeSettings(file) => themes::open_settings(file),
+         Action::OpenIconPack(folder) => themes::open_icon_pack(&folder),
+         Action::DeleteIconPack(folder) => themes::confirm_delete_icon_pack(&folder),
+         Action::OpenThemesFolder => themes::open_folder(),
+         Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {
-            std::thread::spawn(move || {
-               match update::install_listed(&name) {
-                  Ok(installed) => {
-                     log::info!("sunbird settings: {installed}");
-                     phoenix_ui_desktop::toast(&installed.to_string());
-                  },
-                  Err(err) => {
-                     log::warn!("sunbird settings: install {name}: {err}");
-                     phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
-                  },
-               }
-            });
+            std::thread::spawn(move || announce_install(&name, update::install_listed(&name)));
+         },
+         Action::InstallFromRepo(repo, name) => {
+            std::thread::spawn(move || install_from_repo(&repo, &name));
          },
          _ => {},
       }
    });
+}
+
+/// Asks for a plugin repository to add to the catalog.
+fn open_add_repository() {
+   crate::modal::open_prompt(crate::modal::Prompt {
+      title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
+      on_submit: Arc::new(confirm_repository),
+   });
+}
+
+/// Asks before adding repository `text`, since its plugins run with the
+/// user's Discord session and nobody has checked them.
+fn confirm_repository(text: String) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let body = format!(
+      "Plugins from {text} run inside Discord as you: they can read your messages, send messages \
+       and change your account. Sunbird does not review them.\n\nAdd it only if you trust whoever \
+       runs it."
+   );
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    "Add this repository?".to_owned(),
+      sections: vec![
+         ModalSection::Text {
+            title: Some("Unreviewed plugins".to_owned()),
+            text:  body,
+         },
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Add Repository".to_owned(),
+            icon:     None,
+            size:     None,
+            danger:   true,
+            primary:  false,
+            on_press: Arc::new(move || {
+               if let Some(&id) = close_id.get() {
+                  crate::modal::close_page(id);
+               }
+               let text = text.clone();
+               std::thread::spawn(move || {
+                  match phoenix_runtime::repos::add(&text) {
+                     Ok(url) => {
+                        let label = phoenix_runtime::repos::label(&url);
+                        phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+                     },
+                     Err(err) => {
+                        log::warn!("sunbird settings: add repository: {err}");
+                        phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+                     },
+                  }
+               });
+            }),
+         }]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
+}
+
+/// Installs plugin `name` as repository `repo` last listed it.
+fn install_from_repo(repo: &str, name: &str) {
+   let Some(item) = phoenix_runtime::repos::find(repo, name) else {
+      phoenix_ui_desktop::toast(&format!("{name} is no longer in that repository"));
+      return;
+   };
+   announce_install(name, update::install_item(&item));
+}
+
+/// Logs and toasts how a catalog install of `name` went.
+fn announce_install(
+   name: &str,
+   result: Result<phoenix_runtime::installer::Installed, phoenix_runtime::Error>,
+) {
+   match result {
+      Ok(installed) => {
+         log::info!("sunbird settings: {installed}");
+         phoenix_ui_desktop::toast(&installed.to_string());
+      },
+      Err(err) => {
+         log::warn!("sunbird settings: install {name}: {err}");
+         phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+      },
+   }
 }
 
 /// Whether [`locate()`] resolved the builders.
@@ -808,7 +1240,7 @@ fn chain(f: DivMutFn, mut div: RawDiv) -> RawDiv {
 /// are located.
 pub fn host_alloc(size: usize, align: usize) -> Option<*mut u8> {
    // SAFETY: Discord's own `alloc_or_oom`, which aborts rather than return null.
-   SYMBOLS.get().map(|sym| unsafe { (sym.alloc_or_oom)(align, size) })
+   allocator().map(|alloc| unsafe { alloc(align, size) })
 }
 
 /// The `GpuiLayout` decoded from this `Discord.exe`.
@@ -817,9 +1249,16 @@ pub fn layout() -> Option<&'static GpuiLayout> {
 }
 
 /// Discord's `alloc_or_oom`, once the builders are located.
-pub fn alloc_or_oom_addr() -> Option<usize> {
-   SYMBOLS.get().map(|sym| sym.alloc_or_oom as usize)
+pub fn allocator() -> Option<AllocOrOomFn> {
+   SYMBOLS.get().map(|sym| sym.alloc_or_oom)
 }
+
+pub fn alloc_or_oom_addr() -> Option<usize> {
+   allocator().map(|alloc| alloc as usize)
+}
+
+/// `node_style(&node) -> &mut StyleRefinement`.
+pub type NodeStyleFn = unsafe extern "C" fn(*const *mut c_void) -> *mut u8;
 
 /// A `Div`'s `StyleRefinement`, written through the decoded field offsets.
 pub struct Style {
@@ -828,12 +1267,66 @@ pub struct Style {
 }
 
 impl Style {
+   /// The `StyleRefinement` at `ptr`.
+   ///
+   /// # Safety
+   /// `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+   pub const unsafe fn at(ptr: *mut u8, at: &'static StyleOffsets) -> Self {
+      Self { ptr, at }
+   }
+
+   /// The style of one of Discord's own nodes, which `getter` reads.
+   ///
+   /// # Safety
+   /// `getter` is the one `header::node_style` located and `node` a live
+   /// handle.
+   pub unsafe fn of_node(getter: NodeStyleFn, node: *mut c_void) -> Option<Self> {
+      let layout = layout()?;
+      // SAFETY: the getter Discord's own setters call on a live handle,
+      // returning its `StyleRefinement`, laid out as GPUI's.
+      let ptr = unsafe { getter(&raw const node) };
+      // SAFETY: `ptr` is that node's live `StyleRefinement`.
+      (!ptr.is_null()).then(|| unsafe { Self::at(ptr, &layout.style) })
+   }
+
+   /// Fills the node of an icon with `hsla`, which marks where it is painted,
+   /// and keeps the icon's size.
+   pub fn mark_icon(&self, hsla: [f32; 4]) {
+      self.solid_background(hsla);
+      self.float(self.at.flex_shrink, 0.0);
+   }
+
+   /// A name loses a pixel as soon as it shrinks at all. Give its suffix
+   /// almost all the negative space, leaving the name and icons intact.
+   pub fn clip_name_suffix(&self) {
+      const NOWRAP: u8 = 1;
+      self.length(self.at.min_size[0], gpui_px(0.0));
+      self.float(self.at.flex_shrink, 1e9);
+      self.set(self.at.white_space, NOWRAP);
+      self.set(self.at.overflow_x, OVERFLOW_HIDDEN);
+   }
+
    fn put<T>(&self, field: usize, value: T) {
       if field + size_of::<T>() <= self.at.bytes {
          // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
          // `div_style_mut` returned, and the write is inside it.
          unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
       }
+   }
+
+   /// The `T` at `field`, as the `Div` has it.
+   pub fn read<T: Copy>(&self, field: usize) -> Option<T> {
+      (field + size_of::<T>() <= self.at.bytes).then(|| {
+         // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes,
+         // and the read is inside it.
+         unsafe { self.ptr.add(field).cast::<T>().read_unaligned() }
+      })
+   }
+
+   /// A field's bytes as [`Style::read`] took them from another `Div`, for
+   /// fields that own nothing.
+   pub fn raw<const N: usize>(&self, field: usize, bytes: [u8; N]) {
+      self.put(field, bytes);
    }
 
    /// A one-byte enum field.
@@ -874,8 +1367,31 @@ impl Style {
       }
    }
 
+   /// `Some(UnderlineStyle)` or `Some(StrikethroughStyle)`, `thickness` pixels
+   /// thick in the text's own color.
+   pub fn text_line(&self, line: TextLine, thickness: f32) {
+      self.put(line.at + line.color, [0u32; 5]);
+      self.put(line.at + line.thickness, thickness);
+      if let Some(wavy) = line.wavy {
+         self.put(line.at + wavy, 0u8);
+      }
+   }
+
    pub fn shared_string(&self, field: usize, value: SharedString) {
       self.put(field, value);
+   }
+
+   /// The color of a `Some(Background::Solid(hsla))`: tag `0`, a color space
+   /// that is not `None`'s `2`.
+   pub fn solid(&self) -> Option<[f32; 4]> {
+      let field = self.at.background;
+      (field + 0x18 <= self.at.bytes)
+         .then(|| {
+            // SAFETY: `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+            unsafe { self.ptr.add(field).cast::<[u32; 6]>().read_unaligned() }
+         })
+         .filter(|words| words[0] == 0 && words[1] != 2)
+         .map(|words| std::array::from_fn(|at| f32::from_bits(words[2 + at])))
    }
 
    /// `Some(Background::Solid(hsla))`: tag `0`, the color at `+8`, and zeroed
@@ -888,6 +1404,23 @@ impl Style {
          self.put(field + 0x18, [0u64; 6]);
       }
    }
+
+   /// `Some(Background::LinearGradient)` down from clear to `hsla`: tag `1`,
+   /// then the angle and two stops of a color and a share of the way, past the
+   /// unused solid color.
+   pub fn fade_background(&self, hsla: [f32; 4]) {
+      const DOWN: f32 = 180.0;
+      let field = self.at.background;
+      if field + 0x48 <= self.at.bytes {
+         let [h, s, l, _] = hsla;
+         self.put(field, 1u64);
+         self.put(field + 8, [0u64; 2]);
+         self.put(field + 0x18, DOWN);
+         self.put(field + 0x1C, [h, s, l, 0.0, 0.0]);
+         self.put(field + 0x30, [h, s, l, hsla[3], 1.0]);
+         self.put(field + 0x44, 0u32);
+      }
+   }
 }
 
 // ---------------------------------------------------------------------------
@@ -895,10 +1428,30 @@ impl Style {
 // ---------------------------------------------------------------------------
 
 struct Builder {
-   sym: &'static GpuiSymbols,
+   sym:   &'static GpuiSymbols,
+   theme: chrome::Theme,
+   /// Encodes text and icon sizes given in px: [`gpui_px`], [`zoomed`] under
+   /// messages and in the settings pages, or [`at_zoom`] in dialogs.
+   size:  fn(f32) -> u64,
 }
 
 impl Builder {
+   fn new(sym: &'static GpuiSymbols) -> Self {
+      Self {
+         sym,
+         theme: chrome::Theme::live(),
+         size: gpui_px,
+      }
+   }
+
+   /// `self` with its text and icon sizes following Discord's zoom.
+   fn zoomed(self) -> Self {
+      Self {
+         size: zoomed,
+         ..self
+      }
+   }
+
    fn raw_div(&self) -> RawDiv {
       let mut d = RawDiv::zeroed();
       // SAFETY: constructs an empty GPUI `Div` into a buffer that fits it.
@@ -907,8 +1460,13 @@ impl Builder {
    }
 
    fn style_div(&self, div: &mut RawDiv, f: impl FnOnce(&Style)) {
-      // SAFETY: `div_style_mut` returns `Div`'s boxed `StyleRefinement`.
-      let ptr = unsafe { (self.sym.div_style_mut)(&raw mut *div) };
+      // SAFETY: exclusive access to a live Div.
+      unsafe { self.restyle(div, f) };
+   }
+
+   unsafe fn restyle(&self, div: *mut RawDiv, f: impl FnOnce(&Style)) {
+      // SAFETY: the caller's live Div owns its boxed StyleRefinement.
+      let ptr = unsafe { (self.sym.div_style_mut)(div) };
       if !ptr.is_null() {
          f(&Style {
             ptr,
@@ -925,11 +1483,15 @@ impl Builder {
    }
 
    fn h_row(&self, gap_px: f32, space_between: bool) -> RawDiv {
+      self.h_row_gap(gpui_px(gap_px), space_between)
+   }
+
+   fn h_row_gap(&self, gap: u64, space_between: bool) -> RawDiv {
       const ALIGN_CENTER: u8 = 4;
       const JUSTIFY_SPACE_BETWEEN: u8 = 6;
       let mut d = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut d, |s| {
-         s.lengths(&s.at.gap, gpui_px(gap_px));
+         s.lengths(&s.at.gap, gap);
          s.set(s.at.align_items, ALIGN_CENTER);
          if space_between {
             s.set(s.at.justify_content, JUSTIFY_SPACE_BETWEEN);
@@ -940,10 +1502,7 @@ impl Builder {
 
    /// Rounded bordered card container matching Discord's native Settings cards.
    fn card(&self, gap_px: f32, pad_px: f32, radius_px: f32, border_alpha: f32) -> RawDiv {
-      let border = crate::mana_theme::color_to_hsla(
-         crate::mana_theme::sunbird_palette().border,
-         Some(border_alpha),
-      );
+      let border = chrome::Theme::alpha(self.theme.border, border_alpha);
       let mut d = self.v_stack(gap_px);
       self.style_div(&mut d, |s| {
          s.lengths(&s.at.border_widths, gpui_px(1.0));
@@ -982,7 +1541,7 @@ impl Builder {
 
    /// A full-width bar in the border color, filled to `done` in the
    /// accent color.
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    fn progress_bar(&self, done: f32) -> RawDiv {
       const BAR_PX: f32 = 6.0;
       let pal = crate::mana_theme::sunbird_palette();
@@ -1007,10 +1566,7 @@ impl Builder {
 
    /// Subtle 1px horizontal divider line between sections or rows.
    fn divider(&self) -> RawDiv {
-      let border = crate::mana_theme::color_to_hsla(
-         crate::mana_theme::sunbird_palette().border,
-         Some(0.24),
-      );
+      let border = chrome::Theme::alpha(self.theme.border, 0.24);
       let mut d = self.raw_div();
       self.style_div(&mut d, |s| {
          s.length(s.at.border_widths[2], gpui_px(1.0));
@@ -1018,6 +1574,19 @@ impl Builder {
          s.hsla(s.at.border_color, border);
       });
       d
+   }
+
+   fn push_decoration(
+      &self,
+      parent: RawDiv,
+      mut child: RawDiv,
+      owner: Option<DecorationHit>,
+   ) -> RawDiv {
+      if owner.is_some_and(|hit| phoenix_runtime::wasm_decorator_clicks(hit.decorator)) {
+         self.style_div(&mut child, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+      }
+      crate::double_click::listen_decoration(&mut child, owner);
+      self.push_div(parent, child)
    }
 
    fn push_div(&self, mut parent: RawDiv, mut child: RawDiv) -> RawDiv {
@@ -1162,18 +1731,27 @@ impl Builder {
       checks: bool,
       clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
    ) -> (RawDiv, Option<RawDiv>) {
-      let pal = crate::mana_theme::sunbird_palette();
-      let text = crate::mana_theme::color_to_hsla(pal.text, None);
-      let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+      let pal = self.theme;
+      let text = pal.text;
+      let muted = pal.muted;
       let mut picker = self.h_row(8.0, true);
       self.input_surface(&mut picker);
       self.style_div(&mut picker, |s| s.length(s.at.size[0], fraction(0.5)));
       if let Some(label) = self.text_line(chosen, text, 15.0) {
          picker = self.push_div(picker, label);
       }
-      let chevron = if open { "\u{25b4}" } else { "\u{25be}" };
-      if let Some(chevron) = self.text_line(chevron, muted, 14.0) {
-         picker = self.push_div(picker, chevron);
+      // The chevron Discord's own select draws, so a multi-select beside a
+      // native select looks the same.
+      let icon = if open { "icons/ChevronSmallUp.svg" } else { "icons/ChevronSmallDown.svg" };
+      let drawn = SVG.get().is_some_and(|svgs| {
+         let mut chevron = svg_icon(self, svgs, icon, (self.size)(20.0), muted);
+         self.push_any(&mut picker, &mut chevron)
+      });
+      if !drawn {
+         let glyph = if open { "\u{25b4}" } else { "\u{25be}" };
+         if let Some(chevron) = self.text_line(glyph, muted, 14.0) {
+            picker = self.push_div(picker, chevron);
+         }
       }
       let picker = clickable(picker, None);
       if !open {
@@ -1185,8 +1763,8 @@ impl Builder {
          s.lengths(&s.at.padding, gpui_px(4.0));
          s.length(s.at.size[0], fraction(0.5));
       });
-      let chosen_bg = crate::mana_theme::color_to_hsla(pal.accent, Some(0.18));
-      let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
+      let chosen_bg = chrome::Theme::alpha(pal.accent, 0.18);
+      let accent = pal.accent;
       for (at, &(label, chosen)) in options.iter().enumerate() {
          let Some(line) = self.text_line(label, if chosen { text } else { muted }, 14.0) else {
             continue;
@@ -1215,36 +1793,79 @@ impl Builder {
    /// Draws `div` like Discord's text inputs: the darkest surface, a subtle
    /// border, and rounded corners.
    fn input_surface(&self, div: &mut RawDiv) {
-      let pal = crate::mana_theme::sunbird_palette();
+      let theme = self.theme;
       self.style_div(div, |s| {
          s.lengths(&s.at.border_widths, gpui_px(1.0));
          s.lengths(&s.at.corner_radii, gpui_px(8.0));
          s.pad_xy(12.0, 10.0);
-         s.hsla(
-            s.at.border_color,
-            crate::mana_theme::color_to_hsla(pal.border, Some(0.6)),
-         );
-         s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_code, None));
+         s.hsla(s.at.border_color, chrome::Theme::alpha(theme.border, 0.6));
+         s.solid_background(theme.code);
       });
    }
 
-   /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
-   /// be drawn, running `action` when pressed.
-   fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-      let pal = crate::mana_theme::sunbird_palette();
-      let color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   /// An 18px icon drawn from `svg` with `label` as its tooltip, or
+   /// `fallback` as text when icons cannot be drawn, running `action` when
+   /// pressed. `id` names the tooltip's element.
+   fn icon_button(
+      &self,
+      id: &str,
+      svg: &str,
+      fallback: &str,
+      label: &str,
+      action: Action,
+   ) -> Option<RawAnyElement> {
+      self.tinted_icon_button(id, svg, fallback, label, self.theme.muted, action)
+   }
+
+   /// Discord's `mana` icon as a toolbar button running `action`, with
+   /// `label` as its tooltip, or `label` as text where icons cannot be drawn.
+   /// `id` names the tooltip's element.
+   fn tool_button(
+      &self,
+      id: &str,
+      mana: &str,
+      label: &str,
+      color: [f32; 4],
+      action: Action,
+   ) -> Option<RawAnyElement> {
+      let mut cell = chain(self.sym.div_flex, self.raw_div());
+      self.style_div(&mut cell, |s| {
+         s.lengths(&s.at.padding, gpui_px(6.0));
+         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      });
+      let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(mana.to_owned()));
+      if let (Some(svgs), Some(path)) = (SVG.get(), path) {
+         let mut icon = svg_icon(self, svgs, path, (self.size)(20.0), color);
+         self.push_any(&mut cell, &mut icon);
+      } else {
+         cell = self.push_div(cell, self.text_line(label, color, 13.0)?);
+      }
+      crate::composer::buttons::with_tooltip(self.clickable(cell, action), id, label)
+   }
+
+   /// [`Self::icon_button`] in `color`, like the theme's danger red for a
+   /// destructive action.
+   fn tinted_icon_button(
+      &self,
+      id: &str,
+      svg: &str,
+      fallback: &str,
+      label: &str,
+      color: [f32; 4],
+      action: Action,
+   ) -> Option<RawAnyElement> {
       let mut button = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut button, |s| {
          s.lengths(&s.at.padding, gpui_px(4.0));
          s.lengths(&s.at.corner_radii, gpui_px(4.0));
       });
       if let (Some(svgs), Some(path)) = (SVG.get(), crate::icons::register(svg)) {
-         let mut icon = svg_icon(self, svgs, path, gpui_px(18.0), color);
+         let mut icon = svg_icon(self, svgs, path, (self.size)(18.0), color);
          self.push_any(&mut button, &mut icon);
       } else {
          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
       }
-      Some(self.clickable(button, action))
+      crate::composer::buttons::with_tooltip(self.clickable(button, action), id, label)
    }
 
    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
@@ -1260,11 +1881,30 @@ impl Builder {
       font_px: f32,
       weight: Option<f32>,
    ) -> Option<RawDiv> {
+      self.text_line_sized(
+         text,
+         color_hsla,
+         (self.size)(font_px),
+         (self.size)(font_px + 4.0),
+         weight,
+      )
+   }
+
+   /// [`Self::text_line_weighted`] taking encoded [`gpui_px`] or [`gpui_rems`]
+   /// lengths for `font_size` and `line_height`.
+   fn text_line_sized(
+      &self,
+      text: &str,
+      color_hsla: [f32; 4],
+      font_size: u64,
+      line_height: u64,
+      weight: Option<f32>,
+   ) -> Option<RawDiv> {
       let str_into_any = self.sym.str_into_any?;
       let mut line_div = self.raw_div();
       self.style_div(&mut line_div, |s| {
-         s.length(s.at.font_size, gpui_px(font_px));
-         s.length(s.at.line_height, gpui_px(font_px + 4.0));
+         s.length(s.at.font_size, font_size);
+         s.length(s.at.line_height, line_height);
          s.hsla(s.at.text_color, color_hsla);
          if let (Some(field), Some(weight)) = (s.at.font_weight, weight) {
             // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
@@ -1294,12 +1934,22 @@ pub fn div_into_any_addr() -> Option<usize> {
 
 pub fn raw_div() -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.raw_div())
+   Some(Builder::new(sym).raw_div())
 }
 
 pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
    if let Some(sym) = SYMBOLS.get() {
-      Builder { sym }.style_div(div, f);
+      Builder::new(sym).style_div(div, f);
+   }
+}
+
+/// # Safety
+/// `div` is a live native Div with exclusive access for the call. Its storage
+/// can be smaller than a full `RawDiv` scratch buffer.
+pub unsafe fn restyle(div: *mut u8, f: impl FnOnce(&Style)) {
+   if let Some(sym) = SYMBOLS.get() {
+      // SAFETY: the native builder only accesses the Div's actual size.
+      unsafe { Builder::new(sym).restyle(div.cast(), f) };
    }
 }
 
@@ -1313,14 +1963,13 @@ pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
 /// A fresh `Div`'s untouched base `StyleRefinement`, for builds that inline
 /// `StyleRefinement::default`. Its unset fields own nothing, so byte copies
 /// of it are independent defaults.
-#[cfg(x86_desktop)]
-fn unset_refinement() -> Option<&'static [u8]> {
+pub fn unset_refinement() -> Option<&'static [u8]> {
    static UNSET: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
    UNSET
       .get_or_init(|| {
          let sym = SYMBOLS.get()?;
          // ponytail: leaks this one Div, nothing here drops a Div.
-         let mut div = Builder { sym }.raw_div();
+         let mut div = Builder::new(sym).raw_div();
          // SAFETY: `div_style_mut` returns the live Div's boxed
          // `StyleRefinement`, `style.bytes` long.
          unsafe {
@@ -1383,12 +2032,12 @@ pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
 
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.v_stack(gap_px))
+   Some(Builder::new(sym).v_stack(gap_px))
 }
 
 pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.h_row(gap_px, space_between))
+   Some(Builder::new(sym).h_row(gap_px, space_between))
 }
 
 /// [`Builder::dropdown`] for pages built outside this module, whose
@@ -1400,8 +2049,11 @@ pub fn dropdown(
    checks: bool,
    clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
 ) -> Option<(RawDiv, Option<RawDiv>)> {
-   let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.dropdown(chosen, open, options, checks, clickable))
+   let b = Builder {
+      size: at_zoom,
+      ..Builder::new(SYMBOLS.get()?)
+   };
+   Some(b.dropdown(chosen, open, options, checks, clickable))
 }
 
 /// Shows the pointing hand over `div`, as over anything pressable.
@@ -1413,14 +2065,14 @@ pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
    let Some(sym) = SYMBOLS.get() else {
       return parent;
    };
-   Builder { sym }.push_div(parent, child)
+   Builder::new(sym).push_div(parent, child)
 }
 
 pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
-   Builder { sym }.push_any(parent, child)
+   Builder::new(sym).push_any(parent, child)
 }
 
 pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
@@ -1559,25 +2211,35 @@ pub fn flex(div: RawDiv) -> Option<RawDiv> {
 /// An SVG registered at `path`, `size` square (a [`gpui_px`] or
 /// [`gpui_rems`] length) in `color`, or `None` where SVGs cannot be drawn.
 pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyElement> {
-   let builder = Builder {
-      sym: SYMBOLS.get()?,
-   };
+   let builder = Builder::new(SYMBOLS.get()?);
    Some(svg_icon(&builder, SVG.get()?, path, size, color))
 }
 
 /// Mana's `TextBlock`: `title` in its heading weight over `subtitle`.
 pub fn text_block(title: &str, subtitle: &str) -> Option<RawDiv> {
-   Some(
-      Builder {
-         sym: SYMBOLS.get()?,
-      }
-      .text_block(title, subtitle),
-   )
+   Some(Builder::new(SYMBOLS.get()?).text_block(title, subtitle))
+}
+
+/// One line of styled text, as tall as its own line height. `weight` is a
+/// font weight like 600 for semibold, where the build's style has the field.
+pub fn text_line(
+   text: &str,
+   color_hsla: [f32; 4],
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   Builder::new(SYMBOLS.get()?).text_line_weighted(text, color_hsla, font_px, weight)
+}
+
+/// `prepared` drawn like a message's text, in Discord's text color.
+pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
+   let b = Builder::new(SYMBOLS.get()?);
+   Some(markup::draw(&b, prepared, 0, Some(crate::markup::palette().text)))
 }
 
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
    if let Some(sym) = SYMBOLS.get() {
-      Builder { sym }.write_any(div, sret);
+      Builder::new(sym).write_any(div, sret);
    }
 }
 
@@ -1597,7 +2259,7 @@ pub fn push_child(children: *mut c_void, element: &mut RawAnyElement) -> bool {
 pub fn div_any(div: RawDiv) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   Builder { sym }.write_any(div, any.as_mut_ptr());
+   Builder::new(sym).write_any(div, any.as_mut_ptr());
    // SAFETY: `Div::into_any_element` wrote the whole element.
    Some(unsafe { any.assume_init() })
 }
@@ -1638,10 +2300,32 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
    [h, s, l, a]
 }
 
+/// Stores a closure's boxed capture in a host Rc. The supplied vtable must drop the Box.
+pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
+   let rc = alloc_rc_u64(0)?;
+   // SAFETY: the newly allocated Rc has one pointer-sized, aligned data word.
+   unsafe { (&raw mut (*rc).action_id).cast::<*mut T>().write(Box::into_raw(capture)) };
+   Some(rc)
+}
+
 /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
 /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
 pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
    SYMBOLS.get().map(|sym| rc_u64(sym, value))
+}
+
+/// Boxes `value` on Discord's own heap, for a `Box<usize>` Discord frees.
+#[cfg(x86_desktop)]
+#[expect(clippy::cast_ptr_alignment, reason = "allocated with usize's alignment")]
+pub fn alloc_box_usize(value: usize) -> Option<*mut usize> {
+   let sym = SYMBOLS.get()?;
+   // SAFETY: Discord's `alloc_or_oom(align, size)`, which aborts rather than
+   // return null.
+   unsafe {
+      let ptr = (sym.alloc_or_oom)(align_of::<usize>(), size_of::<usize>()).cast::<usize>();
+      ptr.write(value);
+      Some(ptr)
+   }
 }
 
 #[expect(
@@ -1679,11 +2363,16 @@ pub fn supports_accessories() -> bool {
 }
 
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
-/// accessory lines underneath and an optional tinted left accent bar.
+/// accessory lines underneath, its `marks` beside its text and an optional
+/// tinted left accent bar.
 pub fn wrap_with_accessories(
    sret: *mut RawAnyElement,
-   lines: &[(String, Option<u32>)],
+   header: &[Piece],
+   marks: &[Piece],
+   message: u64,
+   lines: &[crate::accessories::RenderedAccessory],
    tint: Option<u32>,
+   row: Option<u32>,
 ) -> bool {
    let muted = crate::mana_theme::color_to_hsla(
       crate::mana_theme::sunbird_palette().text_muted,
@@ -1696,7 +2385,7 @@ pub fn wrap_with_accessories(
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym).zoomed();
 
    // SAFETY: takes ownership of the original rendered `AnyElement` out of
    // `sret`; we write the replacement `AnyElement` back into `sret` before
@@ -1709,12 +2398,13 @@ pub fn wrap_with_accessories(
       // The text color is inherited by child text runs.
       b.style_div(&mut outer, |s| {
          s.hsla(s.at.text_color, hsla);
-         s.length(s.at.border_widths[3], gpui_px(3.0));
-         s.hsla(s.at.border_color, hsla);
          // A faint wash of the tint behind the whole row.
          let [h, sat, l, _] = hsla;
          s.solid_background([h, sat, l, 0.12]);
       });
+   } else if let Some(argb) = row {
+      let hsla = argb_to_hsla(argb);
+      b.style_div(&mut outer, |s| s.solid_background(hsla));
    }
    if !b.push_any(&mut outer, &mut orig) {
       // SAFETY: restore original element if push failed.
@@ -1722,31 +2412,129 @@ pub fn wrap_with_accessories(
       return false;
    }
 
-   if !lines.is_empty() {
+   // The timestamp leaves room for one icon. Text needs its own line.
+   let hovered = mark_layer(&b, marks);
+   let under = header
+      .iter()
+      .chain(marks.iter().filter(|mark| under_content(mark, hovered.is_some())))
+      .cloned()
+      .collect::<Vec<_>>();
+   if !under.is_empty() || !lines.is_empty() {
       let mut acc_box = b.v_stack(2.0);
-      // Indent accessories under the message text column.
+      // Indent accessories under the message text column, which starts
+      // 4.5rem into the row: 72px at 100% zoom and 79px at 110%, as Discord's
+      // zoom sets the rem size.
       b.style_div(&mut acc_box, |s| {
+         const ALIGN_START: u8 = 2;
          let [_, right, bottom, left] = s.at.padding;
-         s.length(right, gpui_px(16.0));
-         s.length(bottom, gpui_px(4.0));
-         s.length(left, gpui_px(72.0));
+         s.set(s.at.align_items, ALIGN_START);
+         s.length(right, gpui_rems(1.0));
+         s.length(bottom, gpui_rems(0.25));
+         s.length(left, gpui_rems(4.5));
       });
-      for (text, color) in lines {
-         let hsla = color.map_or(muted, argb_to_hsla);
-         for subline in text.lines() {
-            if subline.is_empty() {
-               continue;
+      if !under.is_empty() {
+         acc_box = b.push_div(acc_box, inline_row(&b, &under, 12.0));
+      }
+      for line in lines {
+         let hsla = line.color.map_or(muted, argb_to_hsla);
+         let markup = line
+            .markup
+            .as_ref()
+            .map(|markup| markup::draw(&b, markup, message, line.color.map(argb_to_hsla)));
+         if line.owner.is_some()
+            && let Some(icons) = icon_row(&b, &line.icons, hsla, 12.0)
+         {
+            let mut row = b.h_row_gap(zoomed(4.0), false);
+            row = b.push_div(row, icons);
+            if !line.text.is_empty()
+               && let Some(text) = markup.or_else(|| b.text_line(&line.text, hsla, 12.0))
+            {
+               row = b.push_div(row, text);
             }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
-               acc_box = b.push_div(acc_box, line_div);
+            acc_box = b.push_decoration(acc_box, row, line.owner);
+         } else if let Some(drawn) = markup {
+            acc_box = b.push_decoration(acc_box, drawn, line.owner);
+         } else {
+            for subline in line.text.lines().filter(|line| !line.is_empty()) {
+               if let Some(div) = b.text_line(subline, hsla, 12.0) {
+                  acc_box = b.push_decoration(acc_box, div, line.owner);
+               }
             }
          }
       }
       outer = b.push_div(outer, acc_box);
    }
+   if let Some(layer) = hovered {
+      outer = b.push_div(outer, layer);
+   }
+
+   if let Some(argb) = tint {
+      // A left border would push the row's content 3px right of untinted
+      // rows, so the accent bar floats over the row's edge instead.
+      let mut bar = b.raw_div();
+      b.style_div(&mut bar, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&[s.at.inset[0], s.at.inset[2], s.at.inset[3]], gpui_px(0.0));
+         s.length(s.at.size[0], gpui_px(3.0));
+         s.solid_background(argb_to_hsla(argb));
+      });
+      outer = b.push_div(outer, bar);
+   }
 
    b.write_any(outer, sret);
    true
+}
+
+#[cfg(x86_desktop)]
+fn beside_time(marks: &[Piece]) -> Option<Piece> {
+   let mark = marks.iter().find(|mark| !mark.icons.is_empty())?;
+   Some(Piece {
+      text: String::new(),
+      color: mark.color,
+      icons: vec![mark.icons[0].clone()],
+      owner: mark.owner,
+   })
+}
+
+const fn under_content(mark: &Piece, hovered: bool) -> bool {
+   if mark.icons.is_empty() { !mark.text.is_empty() } else { !hovered }
+}
+
+/// A single icon to the left of the timestamp on rows without a header.
+#[cfg(x86_desktop)]
+fn mark_layer(b: &Builder, marks: &[Piece]) -> Option<RawDiv> {
+   /// Set once a layer took no hover style, after which none is tried.
+   static BROKEN: OnceLock<()> = OnceLock::new();
+
+   // At 16px per rem the timestamp can start at 13px. A font size of
+   // 8px gives an 11px icon, with 2px to spare. Both scale with the row.
+   const MARK_PX: f32 = 8.0;
+   const MARK_TOP: f32 = 7.5 / 16.0;
+
+   if marks.is_empty() || BROKEN.get().is_some() || SVG.get().is_none() || !supports_hover_style() {
+      return None;
+   }
+   let mark = beside_time(marks)?;
+   let mut layer = b.raw_div();
+   b.style_div(&mut layer, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+      s.length(s.at.padding[0], gpui_rems(MARK_TOP));
+      s.float(s.at.opacity, 0.0);
+   });
+   if !hover_style(&mut layer, "sunbird-message-mark", |s| s.float(s.at.opacity, 1.0)) {
+      // ponytail: leaks this Div, then stops trying.
+      let _ = BROKEN.set(());
+      log::warn!("message marks: no native hover style, so they draw under the content");
+      return None;
+   }
+   let mark = inline_row(b, &[mark], MARK_PX);
+   Some(b.push_div(layer, mark))
+}
+
+#[cfg(not(x86_desktop))]
+const fn mark_layer(_b: &Builder, _marks: &[Piece]) -> Option<RawDiv> {
+   None
 }
 
 /// Muted accessory text, for lines without a color of their own.
@@ -1761,6 +2549,8 @@ pub struct Piece {
    pub text:  String,
    pub color: Option<u32>,
    pub icons: Vec<Icon>,
+   /// The decorator that drew it on a message, told of a click on it.
+   pub owner: Option<DecorationHit>,
 }
 
 /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
@@ -1770,6 +2560,12 @@ pub struct Icon {
    pub frames:   Arc<[&'static str]>,
    pub frame_ms: u32,
    pub color:    Option<u32>,
+   /// An image the plugin may load, drawn as it is in place of the frames
+   /// where [`inline_row`] can draw images.
+   pub uri:      Option<Arc<str>>,
+   /// The image's corner radius in pixels, at most half its size, which
+   /// draws it round.
+   pub radius:   u8,
 }
 
 impl Icon {
@@ -1796,17 +2592,31 @@ type SvgIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawSvg) -> *mu
 
 static SVG: OnceLock<SvgSymbols> = OnceLock::new();
 
+/// `Svg::path`'s own address in Discord's image, before [`sret_wrap`] gives it
+/// the arm64 trampoline: hooks need code inside the image, and the wrapper is
+/// a separate allocation.
+static SVG_PATH: OnceLock<usize> = OnceLock::new();
+
+/// Where `Svg::path` starts, which the loader hooks to redirect Mana icons.
+pub fn svg_path_target() -> Option<usize> {
+   SVG_PATH.get().copied()
+}
+
 /// Resolves the `Svg` builders, after [`locate()`].
 pub fn locate_svg(ix: &crate::located::LazyIndex<'_>) {
    let located = crate::located::get("svg::svg_builders", || svg_builders(ix)).and_then(|svg| {
-      Ok(SvgBuilders {
-         new: sret_wrap(svg.new)?,
-         path: sret_wrap(svg.path)?,
-         into_any: sret_wrap(svg.into_any)?,
-         ..svg
-      })
+      let raw_path = svg.path;
+      Ok((
+         raw_path,
+         SvgBuilders {
+            new: sret_wrap(svg.new)?,
+            path: sret_wrap(svg.path)?,
+            into_any: sret_wrap(svg.into_any)?,
+            ..svg
+         },
+      ))
    });
-   let found = match located {
+   let (raw_path, found) = match located {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop gpui: {err}, icons fall back to text");
@@ -1831,6 +2641,7 @@ pub fn locate_svg(ix: &crate::located::LazyIndex<'_>) {
          style_box: found.style_box,
       }
    };
+   let _ = SVG_PATH.set(raw_path);
    let _ = SVG.set(symbols);
    log::info!("desktop gpui: resolved Svg builders {found:x?}");
 }
@@ -1842,7 +2653,7 @@ struct SelectSymbols {
    value:       SelectMoveFn,
    into_any:    SelectIntoAnyFn,
    option_new:  OptionNewFn,
-   option_push: OptionPushFn,
+   option_push: VecPusher,
    on_change:   usize,
 }
 
@@ -1857,7 +2668,6 @@ type SelectIntoAnyFn =
    unsafe extern "C" fn(*mut RawAnyElement, *mut RawSelect, *const c_void) -> *mut RawAnyElement;
 type OptionNewFn =
    unsafe extern "C" fn(*mut RawSelect, *const u8, usize, *mut SharedString) -> *mut RawSelect;
-type OptionPushFn = unsafe extern "C" fn(*mut RawVec, *mut RawSelect);
 
 static SELECT: OnceLock<SelectSymbols> = OnceLock::new();
 
@@ -1894,7 +2704,7 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
          value:       std::mem::transmute::<usize, SelectMoveFn>(found.value),
          into_any:    std::mem::transmute::<usize, SelectIntoAnyFn>(found.into_any),
          option_new:  std::mem::transmute::<usize, OptionNewFn>(found.option_new),
-         option_push: std::mem::transmute::<usize, OptionPushFn>(found.option_push),
+         option_push: VecPusher::new(found.option_push),
          on_change:   found.on_change,
       }
    };
@@ -1925,7 +2735,7 @@ pub fn native_select(
       // which Discord's own `push` grows.
       unsafe {
          (sel.option_new)(&raw mut option, value.as_ptr(), value.len(), &raw mut label);
-         (sel.option_push)(&raw mut options, &raw mut option);
+         sel.option_push.push((&raw mut options).cast(), (&raw mut option).cast());
       }
    }
    // `Option<String>`, `None` in the capacity's niche.
@@ -1965,17 +2775,10 @@ pub fn native_select(
 /// # Safety
 /// `ss` points to a live `SharedString`.
 pub unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
-   // SAFETY: the caller's `SharedString`, whose tag says where its bytes are.
+   // SAFETY: the caller's live `SharedString`, whose text lives with it.
    let bytes = unsafe {
-      let ss = &*ss;
-      match ss.tag {
-         SharedString::STATIC => slice::from_raw_parts(ss.ptr, ss.len),
-         SharedString::ARC => slice::from_raw_parts(ss.ptr.add(16), ss.len),
-         len @ 0..SharedString::STATIC => {
-            slice::from_raw_parts(ptr::from_ref(ss).cast::<u8>().add(1), len.into())
-         },
-         _ => return None,
-      }
+      let (text, len) = SharedString::text_at(ss.cast())?;
+      slice::from_raw_parts(text, len)
    };
    str::from_utf8(bytes).ok().map(str::to_owned)
 }
@@ -2031,9 +2834,9 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
    let Some(sym) = SYMBOLS.get() else {
       return;
    };
-   let interactivity = sym.layout.div.interactivity_size;
+   let div = sym.layout.div;
    let found = match crate::located::get("image::img_builders", || {
-      locate::image::img_builders(ix, interactivity)
+      locate::image::img_builders(ix, &div)
    }) {
       Ok(found) => found,
       Err(err) => {
@@ -2081,6 +2884,11 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
 /// `radius`, as an `AnyElement`. A source that parses as a URL is fetched by
 /// GPUI's HTTP client, anything else is read through Discord's asset loader.
 pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<RawAnyElement> {
+   image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
+}
+
+/// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
+fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -2112,9 +2920,9 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
          ptr: style,
          at:  &sym.layout.style,
       };
-      s.length(s.at.size[0], gpui_px(width));
-      s.length(s.at.size[1], gpui_px(height));
-      s.lengths(&s.at.corner_radii, gpui_px(radius));
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
+      s.lengths(&s.at.corner_radii, radius);
       s.float(s.at.flex_shrink, 0.0);
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
@@ -2173,36 +2981,67 @@ fn svg_icon(
 }
 
 /// `pieces` side by side in a row: each piece's icons when it has any and
-/// they can be drawn, else its text.
+/// they can be drawn, else its text. An icon's image is drawn in place of its
+/// SVG where the render's `App` is known ([`with_app`]) or not needed.
 fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
    inline_row_weighted(b, pieces, font_px, None)
 }
 
-/// [`inline_row`] with its text at `weight`.
+/// The text size of pieces after a member's or DM recipient's name, in px at
+/// 100% zoom.
+pub const NAME_PIECE_PX: f32 = 13.0;
+
+/// The box an icon gets in a row of `font_px` text, in px at 100% zoom.
+pub const fn icon_px(font_px: f32) -> f32 {
+   font_px + 3.0
+}
+
+fn icon_row(b: &Builder, glyphs: &[Icon], hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
+   let svg = SVG.get().filter(|_| !glyphs.is_empty())?;
+   let size = icon_px(font_px);
+   let icon_size = zoomed(size);
+   let mut icons = b.h_row_gap(zoomed(2.0), false);
+   for icon in glyphs {
+      let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
+      let image = icon
+         .uri
+         .as_deref()
+         .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
+      let mut element = image.unwrap_or_else(|| {
+         if icon.frames.len() > 1 {
+            DREW_ANIMATED.set(true);
+         }
+         svg_icon(
+            b,
+            svg,
+            icon.path(),
+            icon_size,
+            icon.color.map_or(hsla, argb_to_hsla),
+         )
+      });
+      b.push_any(&mut icons, &mut element);
+   }
+   Some(icons)
+}
+
+/// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
+/// gaps follow Discord's zoom.
 fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
-   let mut row = b.h_row(4.0, false);
+   let mut row = b.h_row_gap(zoomed(4.0), false);
    for piece in pieces {
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
-      if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
-         let mut icons = b.h_row(2.0, false);
-         for icon in &piece.icons {
-            if icon.frames.len() > 1 {
-               DREW_ANIMATED.set(true);
-            }
-            let mut icon = svg_icon(
-               b,
-               svg,
-               icon.path(),
-               gpui_px(font_px + 3.0),
-               icon.color.map_or(hsla, argb_to_hsla),
-            );
-            b.push_any(&mut icons, &mut icon);
-         }
-         row = b.push_div(row, icons);
+      if let Some(icons) = icon_row(b, &piece.icons, hsla, font_px) {
+         row = b.push_decoration(row, icons, piece.owner);
       } else if !piece.text.is_empty()
-         && let Some(line) = b.text_line_weighted(&piece.text, hsla, font_px, weight)
+         && let Some(line) = b.text_line_sized(
+            &piece.text,
+            hsla,
+            zoomed(font_px),
+            zoomed(font_px + 4.0),
+            weight,
+         )
       {
-         row = b.push_div(row, line);
+         row = b.push_decoration(row, line, piece.owner);
       }
    }
    row
@@ -2226,10 +3065,10 @@ pub fn take_animation_drawn() -> bool {
    DREW_ANIMATED.replace(false)
 }
 
-/// Adds `pieces` as one more child of a `Div` Discord built by value, like the
-/// member name's row right after the name, `lead` pixels after the child
-/// before them.
-pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
+/// A plugin view stays one row. After a name, keep runs of icons at full
+/// width and clip the text between them. Without SVG support icons render
+/// their fallback text, just as in `inline_row_weighted`.
+pub fn append_pieces(div: *mut c_void, pieces: &[Piece], name_gap: Option<f32>) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -2239,21 +3078,31 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
    if div.is_null() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
-   let mut row = inline_row(&b, pieces, 13.0);
-   if lead > 0.0 {
-      b.style_div(&mut row, |s| s.length(s.at.padding[3], gpui_px(lead)));
-   }
-   let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   b.write_any(row, any.as_mut_ptr());
-   // SAFETY: `div` is a live `Div` that `Div::child` just returned, whose
-   // children sit at the decoded offset; `push` moves the element into them.
-   unsafe {
-      let children = div
-         .cast::<u8>()
-         .add(sym.layout.div.children)
-         .cast::<c_void>();
-      push(children, any.as_mut_ptr());
+   let b = Builder::new(sym);
+   let icons = |piece: &Piece| name_gap.is_some() && SVG.get().is_some() && !piece.icons.is_empty();
+   for (i, run) in pieces.chunk_by(|a, b| icons(a) == icons(b)).enumerate() {
+      let mut row = inline_row(&b, run, NAME_PIECE_PX);
+      if let Some(lead) = name_gap {
+         b.style_div(&mut row, |style| {
+            let gap = if i == 0 { lead } else { 4.0 };
+            if gap > 0.0 {
+               style.length(style.at.padding[3], zoomed(gap));
+            }
+            if icons(&run[0]) {
+               style.float(style.at.flex_shrink, 0.0);
+            } else {
+               style.clip_name_suffix();
+            }
+         });
+      }
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      b.write_any(row, any.as_mut_ptr());
+      // SAFETY: the caller lends the live Div. Its children live at the
+      // decoded offset and push moves each element into them.
+      unsafe {
+         let children = div.cast::<u8>().add(sym.layout.div.children).cast::<c_void>();
+         push(children, any.as_mut_ptr());
+      }
    }
    true
 }
@@ -2275,7 +3124,7 @@ pub fn wrap_with_rows(
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() || rows.is_empty() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym);
    let mut outer = b.v_stack(6.0);
    if drawn {
       // SAFETY: takes the rendered element out of `sret`; a replacement or
@@ -2294,6 +3143,9 @@ pub fn wrap_with_rows(
    true
 }
 
+/// GPUI's `Overflow::Hidden`.
+pub const OVERFLOW_HIDDEN: u8 = 2;
+
 /// Replaces the `AnyElement` at `slot` with a row of `start` pieces, it, and
 /// `end` pieces pushed to the far end of the space it sits in, `gap` pixels
 /// apart.
@@ -2304,8 +3156,9 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
    if slot.is_null() || sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
-   let mut row = b.h_row(gap, false);
+   let b = Builder::new(sym);
+   let gap = zoomed(gap);
+   let mut row = b.h_row_gap(gap, false);
    if !start.is_empty() {
       row = b.push_div(row, inline_row(&b, start, 13.0));
    }
@@ -2318,7 +3171,6 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
       return false;
    }
    if !end.is_empty() {
-      const OVERFLOW_HIDDEN: u8 = 2;
       // A long name gives way and clips instead of running under the end
       // pieces, which keep their width.
       b.style_div(&mut row, |s| {
@@ -2328,7 +3180,7 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
       });
       let mut tail = inline_row(&b, end, 13.0);
       b.style_div(&mut tail, |s| s.float(s.at.flex_shrink, 0.0));
-      let mut spread = b.h_row(gap, true);
+      let mut spread = b.h_row_gap(gap, true);
       b.style_div(&mut spread, |s| s.length(s.at.size[0], W_FULL));
       spread = b.push_div(spread, row);
       row = b.push_div(spread, tail);
@@ -2341,31 +3193,6 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
 // Sunbird Categorized Native GPUI Settings Page
 // ---------------------------------------------------------------------------
 
-const DESKTOP_FULL: &[&str] = &[
-   "silent-typing",
-   "message-latency",
-   "message-logger",
-   "no-profile-themes",
-   "no-reply-mention",
-   "spoiler-mode",
-   "text-replace",
-   "view-raw",
-   "global-badges",
-   "dearrow",
-   "translate",
-   "clear-urls",
-   "fix-embeds",
-   "platform-indicators",
-   "disable-call-idle",
-   "font-changer",
-   "collapse-channels",
-   "desktop-themes",
-   "fakenitro",
-   "member-count",
-   "read-all",
-   "view-icons",
-];
-
 const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2373,20 +3200,18 @@ enum DesktopCompat {
    Full,
    Partial,
    Unsupported,
-   Unverified,
 }
 
 impl DesktopCompat {
    fn of(name: &str, platform: &phoenix_runtime::PluginPlatform) -> Self {
       if !platform.supported() {
          Self::Unsupported
-      } else if !matches!(platform, phoenix_runtime::PluginPlatform::All) || DESKTOP_FULL.contains(&name)
+      } else if matches!(platform, phoenix_runtime::PluginPlatform::All)
+         && DESKTOP_PARTIAL.contains(&name)
       {
-         Self::Full
-      } else if DESKTOP_PARTIAL.contains(&name) {
          Self::Partial
       } else {
-         Self::Unverified
+         Self::Full
       }
    }
 
@@ -2395,7 +3220,6 @@ impl DesktopCompat {
          Self::Full => None,
          Self::Partial => Some("Partial Desktop"),
          Self::Unsupported => Some("Unsupported"),
-         Self::Unverified => Some("Unverified"),
       }
    }
 
@@ -2407,8 +3231,6 @@ impl DesktopCompat {
          Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
          // Soft violet/purple — distinct from neutral buttons and red Remove
          Self::Unsupported => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
-         // Soft sky blue
-         Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
       }
    }
 }
@@ -2423,163 +3245,22 @@ pub fn render_sunbird_page(
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
-   let b = Builder { sym };
+   let b = Builder::new(sym).zoomed();
 
    ACTIONS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
 
-   let ui = UI_STATE
+   let mut ui = UI_STATE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-
+   ui.tab = ui.tab.or_general();
    let plugins = phoenix_runtime::plugins();
-   let enabled_count = plugins.iter().filter(|p| p.state.is_on()).count();
-
-   let mut root = b.v_stack(16.0);
-
-   // Keep page navigation available when the native category cannot be decoded.
-   root = b.push_div(root, render_header(&b, plugins.len(), enabled_count));
-
-   if !crate::settings::has_sidebar_pages() {
-      let mut tab_bar = b.h_row(8.0, false);
-      for tab in Tab::ALL {
-         let variant = if ui.tab == tab {
-            BtnVariant::Primary
-         } else {
-            BtnVariant::Secondary
-         };
-         tab_bar = b.push_button(
-            tab_bar,
-            tab.id(),
-            tab.title(),
-            variant,
-            BtnSize::Small,
-            Action::SetTab(tab),
-         );
-      }
-      root = b.push_div(root, tab_bar);
-      root = b.push_div(root, b.divider());
-   }
-
-   // 2. Active Category Content
-   match ui.tab {
-      Tab::Plugins => {
-         let search = crate::modal::search_field(app, window);
-         root = render_plugins_tab(&b, root, &plugins, &ui, search);
-      },
-      Tab::Catalog => {
-         let search = crate::modal::search_field(app, window);
-         let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
-         root = render_catalog_tab(&b, root, &installed, &ui, search);
-      },
-      Tab::General => {
-         root = render_general_tab(&b, root);
-      },
-      Tab::Updater => {
-         root = b.push_div(root, updates_card(&b));
-      },
-   }
-
-   b.write_any(root, sret);
+   page::render(&b, &ui, &plugins, sret, window, app);
    true
 }
-
-/// The page's header card: which Sunbird this is, what state it is in, and the
-/// two actions that matter on every tab.
-fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
-   let danger = crate::mana_theme::color_to_hsla(pal.danger, None);
-   let positive = crate::mana_theme::color_to_hsla(pal.positive, None);
-
-   let mut header = b.card(10.0, 16.0, 10.0, 0.20);
-
-   let mut top = b.h_row(12.0, true);
-   let mut names = b.v_stack(4.0);
-   let counts = if total == 0 {
-      format!("v{} · No plugins installed yet", update::VERSION)
-   } else {
-      format!("v{} · {enabled} of {total} plugins on", update::VERSION)
-   };
-   // The styled lines need optional symbols; a build without them still names
-   // Sunbird and its version through the required text block.
-   match (
-      b.text_line_weighted("Sunbird", text, 22.0, Some(600.0)),
-      b.text_line(&counts, muted, 14.0),
-   ) {
-      (Some(title), Some(sub)) => {
-         names = b.push_div(names, title);
-         names = b.push_div(names, sub);
-      }
-      _ => names = b.push_div(names, b.text_block("Sunbird", &counts)),
-   }
-   top = b.push_div(top, names);
-
-   let mut actions = b.h_row(8.0, false);
-   actions = b.push_button(
-      actions,
-      "sunbird-header-reload",
-      "Reload All",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::ReloadAll,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-header-devtools",
-      "DevTools",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::OpenDevTools,
-   );
-   top = b.push_div(top, actions);
-   header = b.push_div(header, top);
-
-   // What is wrong or waiting, then where the console is. A healthy build shows
-   // only the console chip, so the row never crowds the title.
-   let mut chips = b.h_row(8.0, false);
-   let failed = crate::health::snapshot().feature_failures().len();
-   if failed > 0 {
-      let plural = if failed == 1 { "patch" } else { "patches" };
-      let label = format!("{failed} {plural} off on this Discord build");
-      if let Some(chip) = b.chip(&label, danger, 0.16) {
-         chips = b.push_div(chips, chip);
-      }
-   }
-   let waiting = update::found().is_some_and(|found| {
-      found.loader.is_some() || !found.plugins.is_empty()
-   });
-   if waiting
-      && let Some(chip) = b.chip("Update available", positive, 0.16)
-   {
-      chips = b.push_div(chips, chip);
-   }
-   let console = format!("DevTools: {}", phoenix_ui_desktop::DEVTOOLS_SHORTCUT);
-   if let Some(chip) = b.chip(&console, accent, 0.10) {
-      chips = b.push_div(chips, chip);
-   }
-   b.push_div(header, chips)
-}
-
-/// Settings' gear, for a card whose plugin has settings.
-const GEAR_SVG: &str =
-   "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
-    d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
-    L16.04 19.13 L14.19 19.90 L13.83 22.64 L10.17 22.64 L9.81 19.90 L7.96 19.13 L5.77 20.82 L3.18 \
-    18.23 L4.87 16.04 L4.10 14.19 L1.36 13.83 L1.36 10.17 L4.10 9.81 L4.87 7.96 L3.18 5.77 L5.77 \
-    3.18 L7.96 4.87 L9.81 4.10 L10.17 1.36 L13.83 1.36 L14.19 4.10 L16.04 4.87 L18.23 3.18 L20.82 \
-    5.77 L19.13 7.96Z M12 8.6 A3.4 3.4 0 1 0 12 15.4 A3.4 3.4 0 1 0 12 8.6Z\"/></svg>";
-
-/// An `i` in a ring, for a card whose plugin has only details.
-const INFO_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
-                        fill-rule=\"evenodd\" d=\"M12 2 A10 10 0 1 0 12 22 A10 10 0 1 0 12 2Z M12 \
-                        3.8 A8.2 8.2 0 1 1 12 20.2 A8.2 8.2 0 1 1 12 3.8Z M10.9 10.5 H13.1 V17 \
-                        H10.9Z M12 6.4 A1.35 1.35 0 1 0 12 9.1 A1.35 1.35 0 1 0 12 6.4Z\"/></svg>";
 
 impl PluginFilter {
    const fn label(self) -> &'static str {
@@ -2605,7 +3286,7 @@ impl CatalogGroup {
          None => "Show All",
          Some(Self::Desktop) => "Desktop Ready",
          Some(Self::Partial) => "Partial Desktop Support",
-         Some(Self::Other) => "Unsupported & Unverified",
+         Some(Self::Other) => "Unsupported",
       }
    }
 
@@ -2613,1088 +3294,78 @@ impl CatalogGroup {
       match DesktopCompat::of(&item.name, &item.platform) {
          DesktopCompat::Full => Self::Desktop,
          DesktopCompat::Partial => Self::Partial,
-         DesktopCompat::Unsupported | DesktopCompat::Unverified => Self::Other,
+         DesktopCompat::Unsupported => Self::Other,
       }
    }
-}
-
-/// Whether every word of `query` is in `name` or `description`, ignoring case
-/// and the dashes in plugin names, so "message logger" and "messagelogger"
-/// both find `message-logger`.
-fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
-   let fold = |text: &str| text.to_lowercase().replace(['-', '_'], " ");
-   let name = fold(name);
-   let compact = name.replace(' ', "");
-   let text = format!("{name} {}", description.map_or_else(String::new, fold));
-   fold(query)
-      .split_whitespace()
-      .all(|word| text.contains(word) || compact.contains(word))
-}
-
-/// "Filters", the search box and the dropdown with `actions` beside it, and
-/// the dropdown's menu while it is open. Returns what the box holds.
-fn render_filters(
-   b: &Builder,
-   mut root: RawDiv,
-   search: Option<crate::modal::PageField>,
-   dropdown: &Dropdown,
-   actions: RawDiv,
-) -> (RawDiv, String) {
-   let pal = crate::mana_theme::sunbird_palette();
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   if let Some(label) = b.text_line("Filters", text, 16.0) {
-      root = b.push_div(root, label);
-   }
-
-   let mut query = String::new();
-   if let Some(mut field) = search {
-      let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
-      if b.push_any(&mut wrap, &mut field.element) {
-         root = b.push_div(root, wrap);
-         query = field.text;
-      }
-   }
-
-   let mut controls = b.h_row(12.0, true);
-   // Discord's own select, where this build has one.
-   let names: Vec<&str> = dropdown.options.iter().map(|&(label, ..)| label).collect();
-   let chosen = dropdown.options.iter().position(|&(_, chosen, _)| chosen);
-   let choose = register_action(Action::Choose(
-      dropdown.options.iter().map(|(.., action)| action.clone()).collect(),
-   ));
-   let id = match dropdown.toggle {
-      Action::ToggleCatalogFilterMenu => "sunbird-catalog-filter",
-      _ => "sunbird-plugin-filter",
-   };
-   if b.sym.div_push_any.is_some()
-      && let Some(mut select) = native_select(id, &names, chosen, &raw const SELECT_FN_VTBL, choose)
-   {
-      let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], fraction(0.5)));
-      if b.push_any(&mut wrap, &mut select) {
-         controls = b.push_div(controls, wrap);
-         controls = b.push_div(controls, actions);
-         return (b.push_div(root, controls), query);
-      }
-   }
-   let labels: Vec<(&str, bool)> = dropdown
-      .options
-      .iter()
-      .map(|&(label, chosen, _)| (label, chosen))
-      .collect();
-   let (picker, menu) = b.dropdown(dropdown.label, dropdown.open, &labels, false, |div, at| {
-      let action = at.map_or_else(
-         || dropdown.toggle.clone(),
-         |at| dropdown.options[at].2.clone(),
-      );
-      b.clickable(div, action)
-   });
-   controls = b.push_div(controls, picker);
-   controls = b.push_div(controls, actions);
-   root = b.push_div(root, controls);
-   if let Some(menu) = menu {
-      root = b.push_div(root, menu);
-   }
-   (root, query)
-}
-
-/// A dropdown under the search box: its label, whether its menu shows, and
-/// each option with whether it is the chosen one.
-struct Dropdown {
-   label:   &'static str,
-   open:    bool,
-   toggle:  Action,
-   options: Vec<(&'static str, bool, Action)>,
-}
-
-/// `cards` two to a row under a "`title` (count)" label, or `empty` when there
-/// are none.
-fn render_grid(
-   b: &Builder,
-   mut root: RawDiv,
-   title: &str,
-   cards: Vec<RawDiv>,
-   empty: &str,
-) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   if let Some(label) = b.text_line(&format!("{title} ({})", cards.len()), text, 16.0) {
-      root = b.push_div(root, label);
-   }
-   if cards.is_empty() {
-      let mut box_div = b.card(8.0, 16.0, 8.0, 0.18);
-      box_div = b.push_div(box_div, b.text_block("Nothing here", empty));
-      return b.push_div(root, box_div);
-   }
-   let mut grid = b.v_stack(12.0);
-   let mut cards = cards.into_iter();
-   while let Some(first) = cards.next() {
-      let mut row = chain(b.sym.div_flex, b.raw_div());
-      b.style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_px(12.0)));
-      row = b.push_div(row, first);
-      if let Some(second) = cards.next() {
-         row = b.push_div(row, second);
-      } else {
-         // An empty half keeps a lone last card as wide as the others.
-         let mut spacer = b.raw_div();
-         b.style_div(&mut spacer, |s| s.length(s.at.size[0], fraction(0.5)));
-         row = b.push_div(row, spacer);
-      }
-      grid = b.push_div(grid, row);
-   }
-   b.push_div(root, grid)
-}
-
-/// A half-width card: `title` with `badge` and `controls` at its right, and
-/// `desc` under them across the whole card.
-fn grid_card(
-   b: &Builder,
-   title: &str,
-   desc: &str,
-   badge: Option<RawDiv>,
-   controls: RawDiv,
-) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let mut card = b.v_stack(4.0);
-   b.style_div(&mut card, |s| {
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.lengths(&s.at.padding, gpui_px(12.0));
-      s.length(s.at.padding[0], gpui_px(8.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.border, Some(0.24)),
-      );
-      // A faint tint of the text color lifts the card off whatever the theme
-      // paints behind it, where a solid surface gray clashed with dark themes.
-      s.solid_background(crate::mana_theme::color_to_hsla(pal.text, Some(0.03)));
-      s.length(s.at.size[0], fraction(0.5));
-      // Flex items keep their content's width unless allowed below it, which
-      // pushed the pair past the page and the text past the controls.
-      s.length(s.at.min_size[0], gpui_px(0.0));
-   });
-   let text = crate::mana_theme::color_to_hsla(pal.text, None);
-   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   // Without text elements the title and description stay one Mana block
-   // beside the controls.
-   let (mut head, body) = match (
-      b.text_line_weighted(title, text, 16.0, Some(600.0)),
-      b.text_line(desc, muted, 14.0).filter(|_| !desc.is_empty()),
-   ) {
-      (Some(head), body) => (head, body),
-      (None, _) => (b.text_block(title, desc), None),
-   };
-   b.style_div(&mut head, |s| {
-      s.length(s.at.min_size[0], gpui_px(0.0));
-      s.float(s.at.flex_shrink, 1.0);
-   });
-   let mut corner = b.h_row(8.0, false);
-   b.style_div(&mut corner, |s| s.float(s.at.flex_shrink, 0.0));
-   if let Some(badge) = badge {
-      corner = b.push_div(corner, badge);
-   }
-   let row = b.push_div(b.h_row(12.0, true), head);
-   card = b.push_div(card, b.push_div(row, b.push_div(corner, controls)));
-   match body {
-      Some(body) => b.push_div(card, body),
-      None => card,
-   }
-}
-
-/// The filters, then the plugins as a grid of cards. A card's gear or info
-/// icon opens its modal.
-fn render_plugins_tab(
-   b: &Builder,
-   root: RawDiv,
-   plugins: &[phoenix_runtime::PluginInfo],
-   ui: &UiState,
-   search: Option<crate::modal::PageField>,
-) -> RawDiv {
-   let mut actions = b.h_row(6.0, false);
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-install-url",
-      "+ URL",
-      BtnVariant::Primary,
-      BtnSize::Small,
-      Action::OpenInstallUrl,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-install-file",
-      "+ File...",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::InstallFromFile,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-toolbar-reload-all",
-      "Reload All",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::ReloadAll,
-   );
-   let filters = [
-      PluginFilter::All,
-      PluginFilter::Enabled,
-      PluginFilter::Disabled,
-   ];
-   let dropdown = Dropdown {
-      label:   ui.filter.label(),
-      open:    ui.filter_open,
-      toggle:  Action::ToggleFilterMenu,
-      options: filters
-         .into_iter()
-         .map(|filter| {
-            (
-               filter.label(),
-               filter == ui.filter,
-               Action::SetFilter(filter),
-            )
-         })
-         .collect(),
-   };
-   let (root, query) = render_filters(b, root, search, &dropdown, actions);
-
-   let cards = plugins
-      .iter()
-      .filter(|plugin| {
-         ui.filter.keeps(plugin)
-            && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
-      })
-      .map(|plugin| plugin_card(b, plugin))
-      .collect();
-   let empty = if plugins.is_empty() {
-      "Open Plugin Catalog to install plugins."
-   } else {
-      "No plugins match the current filters."
-   };
-   render_grid(b, root, "Plugins", cards, empty)
-}
-
-/// A plugin's card: its name and description, the gear or info icon, and its
-/// switch.
-fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
-   let mut desc = plugin.header.description.clone().unwrap_or_default();
-   // The modal shows the whole error; a stack trace would stretch the card.
-   if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
-      if !desc.is_empty() {
-         desc.push_str(" · ");
-      }
-      desc.push_str("Error: ");
-      desc.push_str(err);
-   }
-   let mut controls = b.h_row(8.0, false);
-   let (svg, fallback) = if plugin.settings.is_empty() {
-      (INFO_SVG, "i")
-   } else {
-      (GEAR_SVG, "\u{2699}")
-   };
-   if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
-      controls = b.push_div(controls, icon);
-   }
-   if plugin.state.supported() {
-      controls = b.push_div(
-         controls,
-         b.switch_row(
-            &format!("sunbird-plugin-{}", plugin.name),
-            "",
-            None,
-            plugin.state.is_on(),
-            Action::TogglePlugin(plugin.name.clone()),
-         ),
-      );
-   }
-   let badge = b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform));
-   grid_card(b, &plugin.name, &desc, badge, controls)
-}
-
-/// The filters, then the site's plugins as a grid of cards, each with its
-/// install button.
-fn render_catalog_tab(
-   b: &Builder,
-   mut root: RawDiv,
-   installed: &HashSet<String>,
-   ui: &UiState,
-   search: Option<crate::modal::PageField>,
-) -> RawDiv {
-   let actions = b.push_button(
-      b.h_row(6.0, false),
-      "sunbird-catalog-refresh",
-      "Refresh",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::RefreshCatalog,
-   );
-   let groups = [
-      None,
-      Some(CatalogGroup::Desktop),
-      Some(CatalogGroup::Partial),
-      Some(CatalogGroup::Other),
-   ];
-   let dropdown = Dropdown {
-      label:   CatalogGroup::label(ui.catalog_filter),
-      open:    ui.catalog_filter_open,
-      toggle:  Action::ToggleCatalogFilterMenu,
-      options: groups
-         .into_iter()
-         .map(|group| {
-            (
-               CatalogGroup::label(group),
-               group == ui.catalog_filter,
-               Action::SetCatalogFilter(group),
-            )
-         })
-         .collect(),
-   };
-   let (filtered_root, query) = render_filters(b, root, search, &dropdown, actions);
-   root = filtered_root;
-
-   let catalog = update::catalog();
-   if matches!(catalog, Catalog::Unfetched) {
-      update::fetch_catalog();
-   }
-   let items = match catalog {
-      Catalog::Unfetched | Catalog::Loading => {
-         let mut box_div = b.card(8.0, 14.0, 8.0, 0.18);
-         box_div = b.push_div(
-            box_div,
-            b.text_block(
-               "Fetching catalog...",
-               "Loading official plugins from assets.sunbird.tools.",
-            ),
-         );
-         return b.push_div(root, box_div);
-      },
-      Catalog::Failed(err) => {
-         let mut box_div = b.card(8.0, 14.0, 8.0, 0.22);
-         box_div = b.push_div(
-            box_div,
-            b.action_row(
-               "sunbird-catalog-retry",
-               "Could not reach catalog",
-               &err,
-               "Retry",
-               BtnVariant::Primary,
-               BtnSize::Small,
-               Action::RefreshCatalog,
-            ),
-         );
-         return b.push_div(root, box_div);
-      },
-      Catalog::Loaded(items) => items,
-   };
-
-   let cards = items
-      .iter()
-      .filter(|item| {
-         ui.catalog_filter
-            .is_none_or(|group| CatalogGroup::of(item) == group)
-            && matches_query(&item.name, Some(&item.description), &query)
-      })
-      .map(|item| catalog_card(b, item, installed.contains(&item.name)))
-      .collect();
-   render_grid(
-      b,
-      root,
-      "Plugins",
-      cards,
-      "No plugins match the current filters.",
-   )
-}
-
-/// A site plugin's card: its name, description and note, and its install
-/// button after its desktop support tag.
-fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
-   let mut desc = item.description.clone();
-   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
-      desc.push_str(" · Note: ");
-      desc.push_str(note);
-   }
-   let mut controls = b.h_row(0.0, false);
-   if item.platform.supported() {
-      controls = b.push_button(
-         controls,
-         &format!("sunbird-cat-{}", item.name),
-         if installed { "Reinstall" } else { "Install" },
-         if installed {
-            BtnVariant::Secondary
-         } else {
-            BtnVariant::Primary
-         },
-         BtnSize::Small,
-         Action::InstallCatalog(item.name.clone()),
-      );
-   }
-   let badge = b.compat_badge(DesktopCompat::of(&item.name, &item.platform));
-   grid_card(b, &item.name, &desc, badge, controls)
-}
-
-/// The page the last gear or info icon opened and its plugin, rebuilt after
-/// each change on it.
-static PLUGIN_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
-/// The plugin and setting key whose dropdown is open on a plugin's page.
-static OPEN_SELECT: Mutex<OpenSelect> = Mutex::new(OpenSelect {
-   opened: 0,
-   select: None,
-});
-
-struct OpenSelect {
-   /// Counts plugin pages opened, so a toggle queued on a closed page does
-   /// not open a dropdown on the next one.
-   opened: u64,
-   select: Option<(String, String)>,
-}
-
-fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
-   // Without text elements every label and option on the page would be blank.
-   if !supports_accessories() {
-      log::warn!("desktop plugin page: GPUI text elements unavailable, not opening {name}");
-      return;
-   }
-   crate::modal::refill_page_fields();
-   {
-      let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      open.opened += 1;
-      open.select = None;
-   }
-   if let Some(spec) = plugin_page(name) {
-      crate::modal::prime_page(&spec, app, window);
-      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
-         Some((crate::modal::open_page(spec), name.to_owned()));
-   }
-}
-
-/// The open plugin page's id, if it is `name`'s. A press handled after
-/// another plugin's page opened must leave that page alone.
-fn plugin_page_id(name: &str) -> Option<u64> {
-   PLUGIN_PAGE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .filter(|(_, owner)| owner == name)
-      .map(|(id, _)| *id)
-}
-
-/// Shows `name`'s page again with what changed, and the cards under it.
-fn refresh_plugin_page(name: &str) {
-   if let (Some(id), Some(spec)) = (plugin_page_id(name), plugin_page(name)) {
-      crate::modal::replace_page(id, spec);
-   }
-   crate::modal::force_redraw();
-}
-
-fn page_button(
-   label: &str,
-   primary: bool,
-   on_press: impl Fn() + Send + Sync + 'static,
-) -> ModalButton {
-   ModalButton {
-      label: label.to_owned(),
-      danger: false,
-      primary,
-      on_press: Arc::new(on_press),
-   }
-}
-
-/// A plugin's modal: what it is and reaches, its actions, and its settings
-/// while it is on.
-fn plugin_page(name: &str) -> Option<PageModalSpec> {
-   let plugin = phoenix_runtime::plugins()
-      .into_iter()
-      .find(|p| p.name == name)?;
-   let mut sections = Vec::new();
-   if let Some(desc) = &plugin.header.description {
-      sections.push(ModalSection::Text {
-         title: None,
-         text:  desc.clone(),
-      });
-   }
-
-   let mut about = Vec::new();
-   match (&plugin.header.version, &plugin.header.author) {
-      (Some(version), Some(author)) => about.push(format!("v{version} by {author}")),
-      (Some(version), None) => about.push(format!("v{version}")),
-      (None, Some(author)) => about.push(format!("By {author}")),
-      (None, None) => {},
-   }
-   if plugin.permissions.is_empty() {
-      about.push("No permissions".to_owned());
-   } else {
-      let labels = plugin
-         .permissions
-         .iter()
-         .map(|permission| permission.label());
-      about.push(format!("Reaches {}", labels.collect::<Vec<_>>().join(", ")));
-   }
-   match DesktopCompat::of(&plugin.name, &plugin.header.platform) {
-      DesktopCompat::Full => {},
-      DesktopCompat::Partial => about.push("Partial desktop support".to_owned()),
-      DesktopCompat::Unsupported => about.push("Unsupported on this platform".to_owned()),
-      DesktopCompat::Unverified => about.push("Unverified on desktop".to_owned()),
-   }
-   if let Some(err) = plugin.state.error() {
-      about.push(format!("Error: {err}"));
-   }
-   sections.push(ModalSection::Text {
-      title: Some("About".to_owned()),
-      text:  about.join("\n"),
-   });
-
-   let mut actions = Vec::new();
-   // A wasm plugin has no JS source to edit.
-   if !phoenix_runtime::runs_wasm(&plugin.name) {
-      let owned = plugin.name.clone();
-      actions.push(page_button("Edit Code", false, move || {
-         // Edit Code does not touch the GPUI window or app context.
-         run(Action::EditPluginCode(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
-      }));
-   }
-
-   if plugin.state.is_on() && plugin.installed {
-      let owned = plugin.name.clone();
-      actions.push(page_button("Reload", false, move || {
-         phoenix_runtime::reload(&owned);
-         refresh_plugin_page(&owned);
-      }));
-   }
-
-   if !plugin.state.is_on() && plugin.installed {
-      let owned = plugin.name.clone();
-      actions.push(ModalButton {
-         label:    "Remove".to_owned(),
-         danger:   true,
-         primary:  false,
-         on_press: Arc::new(move || {
-            // Removing a plugin does not touch the GPUI window or app context.
-            run(Action::UninstallPlugin(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
-            if let Some(id) = plugin_page_id(&owned) {
-               crate::modal::close_page(id);
-            }
-         }),
-      });
-   }
-
-   sections.push(ModalSection::Footer(actions));
-
-   if plugin.settings.is_empty() {
-      return Some(PageModalSpec {
-         title: plugin.name,
-         sections,
-      });
-   }
-   if !plugin.state.is_on() {
-      sections.push(ModalSection::Text {
-         title: Some("Settings".to_owned()),
-         text:  "Turn the plugin on to change them.".to_owned(),
-      });
-      return Some(PageModalSpec {
-         title: plugin.name,
-         sections,
-      });
-   }
-   for setting in &plugin.settings {
-      sections.push(setting_section(&plugin.name, setting));
-   }
-   Some(PageModalSpec {
-      title: plugin.name,
-      sections,
-   })
-}
-
-/// One setting on a plugin's modal. Each change shows the page again.
-fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
-   let title = |shown: Option<&str>| {
-      let mut line = setting.title.clone();
-      for part in [setting.description.as_deref(), shown]
-         .into_iter()
-         .flatten()
-      {
-         if !part.is_empty() {
-            line.push_str(" · ");
-            line.push_str(part);
-         }
-      }
-      Some(line)
-   };
-   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
-   match &setting.control {
-      Control::Switch(checked) => {
-         ModalSection::Switch {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            checked:     *checked,
-            on_toggle:   Arc::new(move |on| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Switch(on));
-               refresh_plugin_page(&plugin);
-            }),
-         }
-      },
-      Control::Select { options, chosen } => {
-         select_section(&plugin, &key, setting, options, Picked::One(chosen))
-      },
-      Control::Multi { options, chosen } => {
-         select_section(&plugin, &key, setting, options, Picked::Many(chosen))
-      },
-      Control::Button => {
-         ModalSection::Buttons {
-            title:   setting.description.clone(),
-            buttons: vec![page_button(&setting.title, false, move || {
-               phoenix_runtime::press(&plugin, &key);
-            })],
-         }
-      },
-      Control::Text(value) => {
-         ModalSection::Field {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.clone(),
-            multiline:   setting.multiline,
-            on_change:   Arc::new(move |text| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(text));
-            }),
-         }
-      },
-      Control::Number(value) => {
-         ModalSection::Field {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.to_string(),
-            multiline:   false,
-            // Text that is not a number yet waits for the next change.
-            on_change:   Arc::new(move |text| {
-               if let Ok(number) = text.trim().parse::<f64>()
-                  && number.is_finite()
-               {
-                  phoenix_runtime::set_setting(&plugin, &key, Chosen::Number(number));
-               }
-            }),
-         }
-      },
-      // A secret is never drawn, so it is typed into the editor, which starts
-      // empty.
-      Control::Secret(value) => {
-         let shown = if value.is_empty() { "not set" } else { "set" };
-         let reopen = plugin.clone();
-         let field = SettingField {
-            plugin,
-            key,
-            title: setting.title.clone(),
-            // Closing the editor brings the page back, still showing the old
-            // value.
-            then: Some(Arc::new(move || refresh_plugin_page(&reopen))),
-         };
-         ModalSection::Buttons {
-            title:   title(Some(shown)),
-            buttons: vec![page_button("Edit", false, move || {
-               crate::modal::open_setting_editor(field.clone());
-            })],
-         }
-      },
-   }
-}
-
-/// A muted heading above a card, so a long tab reads as groups.
-fn section_title(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
-   let pal = crate::mana_theme::sunbird_palette();
-   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   if let Some(label) = b.text_line_weighted(title, muted, 13.0, Some(600.0)) {
-      root = b.push_div(root, label);
-   }
-   root
-}
-
-/// What a select (one value) or multiselect (any number) setting holds.
-#[derive(Clone, Copy)]
-enum Picked<'a> {
-   One(&'a str),
-   Many(&'a [String]),
-}
-
-impl Picked<'_> {
-   fn has(self, value: &str) -> bool {
-      match self {
-         Self::One(chosen) => chosen == value,
-         Self::Many(chosen) => chosen.iter().any(|picked| picked == value),
-      }
-   }
-}
-
-/// A select or multiselect setting as a dropdown, open while [`OPEN_SELECT`]
-/// names it. A multiselect's menu stays open while options are ticked.
-fn select_section(
-   plugin: &str,
-   key: &str,
-   setting: &phoenix_runtime::Setting,
-   options: &[phoenix_runtime::Choice],
-   picked: Picked<'_>,
-) -> ModalSection {
-   let this = (plugin.to_owned(), key.to_owned());
-   let (opened, open) = {
-      let open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      (open.opened, open.select.as_ref() == Some(&this))
-   };
-   let labels: Vec<&str> = options
-      .iter()
-      .filter(|option| picked.has(&option.value))
-      .map(|option| option.label.as_str())
-      .collect();
-   let shown = match (picked, labels.as_slice()) {
-      (Picked::One(chosen), []) => chosen.to_owned(),
-      (Picked::Many(_), []) => "None".to_owned(),
-      (_, [one]) => (*one).to_owned(),
-      (_, [first, second]) => format!("{first}, {second}"),
-      (_, [first, rest @ ..]) => format!("{first} and {} more", rest.len()),
-   };
-   let many = matches!(picked, Picked::Many(_));
-   let options = options
-      .iter()
-      .map(|option| {
-         let (plugin, key, value) = (plugin.to_owned(), key.to_owned(), option.value.clone());
-         // A second tick can land before the page rebuilds, so the press reads
-         // what the setting holds then, and finds its option by value.
-         let pick: crate::modal::OnPress = Arc::new(move || {
-            if !many {
-               let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-               if open
-                  .select
-                  .as_ref()
-                  .is_some_and(|(owner, open_key)| *owner == plugin && *open_key == key)
-               {
-                  open.select = None;
-               }
-               drop(open);
-            }
-            if let Some(next) = phoenix_runtime::plugins()
-               .into_iter()
-               .find(|info| info.name == plugin)
-               .and_then(|info| info.settings.into_iter().find(|setting| setting.key == key))
-               .and_then(|setting| {
-                  let (Control::Select { options, .. } | Control::Multi { options, .. }) =
-                     &setting.control
-                  else {
-                     return None;
-                  };
-                  let at = options.iter().position(|choice| choice.value == value)?;
-                  setting.control.pick(at)
-               })
-            {
-               phoenix_runtime::set_setting(&plugin, &key, next);
-            }
-            refresh_plugin_page(&plugin);
-         });
-         (option.label.clone(), picked.has(&option.value), pick)
-      })
-      .collect();
-   ModalSection::Select {
-      id: format!("sunbird-set-{plugin}-{key}"),
-      label: setting.title.clone(),
-      description: setting.description.clone(),
-      chosen: shown,
-      open,
-      checks: many,
-      toggle: Arc::new(move || {
-         let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-         if open.opened != opened {
-            return;
-         }
-         open.select = if open.select.as_ref() == Some(&this) {
-            None
-         } else {
-            Some(this.clone())
-         };
-         drop(open);
-         refresh_plugin_page(&this.0);
-      }),
-      options,
-   }
-}
-
-fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   root = section_title(b, root, "Developer");
-   root = b.push_div(root, developer_card(b));
-   root = section_title(b, root, "Startup");
-   root = b.push_div(root, startup_card(b));
-   root
-}
-
-/// Discord's staff switches and the two runtime controls.
-fn developer_card(b: &Builder) -> RawDiv {
-   let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
-   dev_card = b.push_div(
-      dev_card,
-      b.switch_row(
-         "sunbird-staff-unlock",
-         "Staff Unlock",
-         Some("Unlock Discord staff-only settings, experiments, and internal developer menus."),
-         phoenix_runtime::staff_enabled(),
-         Action::ToggleStaff,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
-   dev_card = b.push_div(
-      dev_card,
-      b.action_row(
-         "sunbird-open-devtools",
-         "Runtime Console & DevTools",
-         &format!(
-            "Evaluate JavaScript in QuickJS and view live runtime logs ({}).",
-            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
-         ),
-         "Open DevTools",
-         BtnVariant::Secondary,
-         BtnSize::Medium,
-         Action::OpenDevTools,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
-   dev_card = b.push_div(
-      dev_card,
-      b.action_row(
-         "sunbird-reload-all",
-         "Reload All Plugins",
-         "Re-evaluate every currently enabled plugin without restarting Discord.",
-         "Reload All",
-         BtnVariant::Secondary,
-         BtnSize::Medium,
-         Action::ReloadAll,
-      ),
-   );
-   dev_card
-}
-
-/// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
-fn startup_card(b: &Builder) -> RawDiv {
-   let config = crate::config::load();
-   let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
-   start_card = b.push_div(
-      start_card,
-      b.switch_row(
-         "sunbird-auto-start",
-         "Start Sunbird on login",
-         Some("Open Discord with Sunbird when you sign in to your computer."),
-         config.auto_start,
-         Action::SetStartupSetting(|config, on| config.auto_start = on),
-      ),
-   );
-   #[cfg(windows)]
-   {
-      start_card = b.push_div(start_card, b.divider());
-      start_card = b.push_div(
-         start_card,
-         b.switch_row(
-            "sunbird-start-minimized",
-            "Start minimized on login",
-            Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
-            config.start_minimized,
-            Action::SetStartupSetting(|config, on| config.start_minimized = on),
-         ),
-      );
-   }
-   start_card = b.push_div(start_card, b.divider());
-   start_card = b.push_div(
-      start_card,
-      b.switch_row(
-         "sunbird-auto-update",
-         "Auto-update Sunbird on launch",
-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
-         config.auto_update,
-         Action::SetStartupSetting(|config, on| config.auto_update = on),
-      ),
-   );
-   let failed = crate::health::snapshot().feature_failures();
-   if !failed.is_empty() {
-      let names = failed
-         .iter()
-         .map(|patch| patch.name)
-         .collect::<Vec<_>>()
-         .join(", ");
-      start_card = b.push_div(start_card, b.divider());
-      start_card = b.push_div(
-         start_card,
-         b.text_block(
-            "Patch Health",
-            &format!(
-               "Some features did not hook on this Discord build and are off: {names}. The rest \
-                of Sunbird works."
-            ),
-         ),
-      );
-   }
-   start_card
-}
-
-/// Sunbird's own update check.
-fn updates_card(b: &Builder) -> RawDiv {
-   let (upd_desc, upd_btn, upd_var, upd_act) = updates_card_state();
-   let mut upd_card = b.card(10.0, 16.0, 8.0, 0.20);
-   upd_card = b.push_div(
-      upd_card,
-      b.action_row(
-         "sunbird-updates",
-         "Sunbird Updates",
-         &upd_desc,
-         upd_btn,
-         upd_var,
-         BtnSize::Medium,
-         upd_act,
-      ),
-   );
-   #[cfg(windows)]
-   {
-      upd_card = b.push_div(b.push_div(upd_card, b.divider()), discord_row(b));
-   }
-   upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
-   upd_card
-}
-
-/// Discord's own update: the pinned build, downloaded only on a press, with
-/// a bar while it downloads.
-#[cfg(windows)]
-fn discord_row(b: &Builder) -> RawDiv {
-   use crate::discord_update::{
-      self as discord,
-      State,
-   };
-   let state = discord::state();
-   if matches!(state, State::Unchecked) {
-      discord::check();
-   }
-   let (line, fraction) = discord::describe(&state);
-   let (label, variant, step) = match state {
-      State::Unchecked | State::Checking => {
-         ("Checking...", BtnVariant::Secondary, DiscordStep::Check)
-      },
-      State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
-      State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
-      State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
-      State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),
-      State::Ready(_) => ("Restart Discord", BtnVariant::Primary, DiscordStep::Restart),
-      State::Failed(_) => ("Try Again", BtnVariant::Secondary, DiscordStep::Check),
-   };
-   let row = b.action_row(
-      "sunbird-discord-update",
-      "Discord",
-      &line,
-      label,
-      variant,
-      BtnSize::Medium,
-      Action::DiscordUpdate(step),
-   );
-   let Some(fraction) = fraction else {
-      return row;
-   };
-   let mut stack = b.v_stack(8.0);
-   stack = b.push_div(stack, row);
-   b.push_div(stack, b.progress_bar(fraction))
-}
-
-const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
-
-fn server_row(b: &Builder) -> RawDiv {
-   b.action_row(
-      "sunbird-join-server",
-      "Sunbird Discord Server",
-      "Get help, report bugs, and follow new releases.",
-      "Join Server",
-      BtnVariant::Secondary,
-      BtnSize::Medium,
-      Action::JoinServer,
-   )
-}
-
-fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
-   let status = update::status();
-   if update::busy() {
-      return (
-         status.unwrap_or_else(|| "Checking for updates...".to_owned()),
-         "Working...",
-         BtnVariant::Secondary,
-         Action::CheckUpdates,
-      );
-   }
-   if let Some(found) = update::found() {
-      if !found.plugins.is_empty() {
-         let desc = match &found.loader {
-            Some(version) => {
-               let updates_loader = phoenix_runtime::platform()
-                  .is_some_and(<dyn phoenix_runtime::Platform>::updates_loader);
-               let hint = if crate::loader_is_installed(version) {
-                  " (restart to apply)"
-               } else if updates_loader {
-                  ""
-               } else {
-                  " (restart to update)"
-               };
-               format!(
-                  "Plugin updates ready: {} · Sunbird {version} available{hint}",
-                  found.plugins.join(", ")
-               )
-            },
-            None => format!("Plugin updates ready: {}", found.plugins.join(", ")),
-         };
-         return (
-            desc,
-            "Apply Updates",
-            BtnVariant::Primary,
-            Action::ApplyUpdates,
-         );
-      }
-      if let Some(version) = found.loader {
-         if crate::recovery::installs_loader() {
-            if crate::loader_is_installed(&version) {
-               return (
-                  "Restart Sunbird to apply the installed update.".to_owned(),
-                  "Check for Updates",
-                  BtnVariant::Secondary,
-                  Action::CheckUpdates,
-               );
-            }
-            return (
-               status.unwrap_or_else(|| format!("Sunbird {version} is available.")),
-               "Apply Updates",
-               BtnVariant::Primary,
-               Action::ApplyUpdates,
-            );
-         }
-         return (
-            format!("Sunbird {version} is available — restart Sunbird to update."),
-            "Check for Updates",
-            BtnVariant::Secondary,
-            Action::CheckUpdates,
-         );
-      }
-   }
-   (
-      status.unwrap_or_else(|| format!("Sunbird {} is up to date.", update::VERSION)),
-      "Check for Updates",
-      BtnVariant::Secondary,
-      Action::CheckUpdates,
-   )
 }
 
 #[cfg(test)]
 mod tests {
-   use super::matches_query;
+   use std::collections::{BTreeMap, BTreeSet};
 
    #[test]
-   fn search_ignores_dashes_and_word_order() {
-      let desc = Some("Keeps deleted messages and edit history");
-      for query in [
-         "message logger",
-         "messagelogger",
-         "Message-Logger",
-         "logger",
-         "edit deleted",
-         "messagelogger history",
-      ] {
-         assert!(matches_query("message-logger", desc, query), "{query}");
-      }
-      assert!(!matches_query("message-logger", desc, "typing"));
+   fn staged_update_covers_only_the_same_release_and_plugin_contents() {
+      let mut update = phoenix_runtime::update::Update {
+         loader:      Some("1".to_owned()),
+         loader_crcs: BTreeMap::new(),
+         plugins:     vec!["example".to_owned()],
+         plugin_crcs: [("example".to_owned(), 42)].into(),
+         wasm:        BTreeSet::new(),
+         origins:     BTreeMap::new(),
+      };
+      let mut installed = crate::InstalledUpdate {
+         version: "1".to_owned(),
+         staged:  None,
+      };
+      assert!(!installed.ready_for(&update));
+      installed.staged = Some(update.clone());
+      assert!(installed.ready_for(&update));
+      update.wasm.insert("example".to_owned());
+      assert!(!installed.ready_for(&update));
+      update.wasm.clear();
+      update.plugin_crcs.insert("example".to_owned(), 43);
+      assert!(!installed.ready_for(&update));
+      update.plugins.clear();
+      update.plugin_crcs.clear();
+      assert!(installed.ready_for(&update));
+      update.loader = Some("2".to_owned());
+      assert!(!installed.ready_for(&update));
+   }
+
+   #[cfg(x86_desktop)]
+   fn marks(icons: &[usize]) -> Vec<super::Piece> {
+      icons
+         .iter()
+         .map(|count| {
+            super::Piece {
+               text:  "text".to_owned(),
+               color: None,
+               owner: None,
+               icons: vec![
+                  super::Icon {
+                     frames:   std::sync::Arc::from([""]),
+                     frame_ms: 0,
+                     color:    None,
+                     uri:      None,
+                     radius:   0,
+                  };
+                  *count
+               ],
+            }
+         })
+         .collect()
+   }
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn one_icon_shows_beside_the_time_and_text_under_the_content() {
+      let pieces = marks(&[0, 3, 1]);
+      assert!(super::beside_time(&pieces[..1]).is_none());
+      assert_eq!(super::beside_time(&pieces).unwrap().icons.len(), 1);
+      let under = |hovered| {
+         pieces.iter().map(|mark| super::under_content(mark, hovered)).collect::<Vec<_>>()
+      };
+      assert_eq!(under(true), [true, false, false]);
+      assert_eq!(under(false), [true, true, true]);
    }
 }

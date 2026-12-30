@@ -34,10 +34,6 @@ use crate::gpui::{
 
 type RenderFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
 
-/// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
-/// None }`, which lays a hidden view out at no size.
-const DISPLAY_NONE: u8 = 3;
-
 /// One plugin's rows around the views a name matched.
 struct Patch {
    id:      u64,
@@ -113,6 +109,7 @@ pub fn add(plugin: &str, name: &str, spec: Spec) -> Result<u64, String> {
       hook(entry)?;
    }
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   let affected = entries.clone();
    PATCHES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -124,7 +121,7 @@ pub fn add(plugin: &str, name: &str, spec: Spec) -> Result<u64, String> {
          after: spec.after,
          hidden: spec.hidden,
       });
-   crate::modal::force_redraw();
+   invalidate(&affected);
    Ok(id)
 }
 
@@ -135,8 +132,9 @@ pub fn update(id: u64, spec: Spec) {
       patch.before = spec.before;
       patch.after = spec.after;
       patch.hidden = spec.hidden;
+      let affected = patch.entries.clone();
       drop(patches);
-      crate::modal::force_redraw();
+      invalidate(&affected);
    }
 }
 
@@ -144,11 +142,30 @@ pub fn update(id: u64, spec: Spec) {
 /// nothing.
 pub fn remove(id: Option<u64>, plugin: &str) {
    let mut patches = PATCHES.lock().unwrap_or_else(PoisonError::into_inner);
-   let before = patches.len();
-   patches.retain(|patch| id.map_or_else(|| patch.plugin != plugin, |id| patch.id != id));
-   let changed = patches.len() != before;
+   let mut affected = Vec::new();
+   patches.retain(|patch| {
+      let remove = id.map_or_else(|| patch.plugin == plugin, |id| patch.id == id);
+      if remove {
+         affected.extend_from_slice(&patch.entries);
+      }
+      !remove
+   });
    drop(patches);
-   if changed {
+   if !affected.is_empty() {
+      affected.sort_unstable();
+      affected.dedup();
+      invalidate(&affected);
+   }
+}
+
+fn invalidate(entries: &[usize]) {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   for &entry in entries {
+      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::View(entry)]);
+   }
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   {
+      let _ = entries;
       crate::modal::force_redraw();
    }
 }
@@ -206,6 +223,16 @@ unsafe extern "C" fn detour<const SLOT: usize>(
       std::mem::transmute::<usize, RenderFn>(orig.load(Ordering::Acquire))(out, closure, window, cx)
    };
    let entry = entry.load(Ordering::Acquire);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if entry != 0 {
+      // SAFETY: the cached-view closure receives the live Window on GPUI's UI thread.
+      unsafe {
+         crate::redraw::capture(
+            crate::redraw::Target::View(entry),
+            ptr::with_exposed_provenance_mut(window),
+         );
+      }
+   }
    let _ = panic::catch_unwind(AssertUnwindSafe(|| wrap(entry, out)));
    ret
 }
@@ -268,7 +295,7 @@ fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
       return Some(Vec::new());
    }
    let mut row = gpui::h_row(4.0, false)?;
-   if !gpui::append_pieces((&raw mut row).cast(), pieces, 0.0) {
+   if !gpui::append_pieces((&raw mut row).cast(), pieces, None) {
       return None;
    }
    Some(vec![gpui::div_any(row)?])
@@ -279,7 +306,7 @@ fn hide(mut element: RawAnyElement) -> RawAnyElement {
    let Some(mut holder) = gpui::raw_div() else {
       return element;
    };
-   gpui::style_div(&mut holder, |s| s.set(s.at.display, DISPLAY_NONE));
+   gpui::style_div(&mut holder, |s| s.set(s.at.display, gpui::DISPLAY_NONE));
    if !gpui::push_any(&mut holder, &mut element) {
       return element;
    }
@@ -327,7 +354,7 @@ const fn words(element: &RawAnyElement) -> [usize; 4] {
 /// # Safety
 ///
 /// `out` holds a live `AnyElement`.
-unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
+pub unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
    let (vtable, offset) = div_shape()?;
    // SAFETY: the caller's guarantee.
    let [_, data, held, _] = words(unsafe { &*out });
@@ -335,27 +362,33 @@ unsafe fn root_div(out: *const RawAnyElement) -> Option<*mut u8> {
       .then(|| ptr::with_exposed_provenance_mut::<u8>(data).wrapping_add(offset))
 }
 
-/// Puts `before` first and `after` last among `root`'s children, the rest
-/// hidden when `hidden`. A `Div` keeps its children in a `SmallVec` of two
-/// inline elements: the elements, or a heap pointer and length, then the
-/// capacity, which is the length while inline.
+/// The `Interactivity` box of the `Div` at `div`, which moves along with it.
 ///
 /// # Safety
 ///
-/// `root` is a live `Div` no one else touches during the call.
+/// `div` is a live `Div`.
+pub unsafe fn interactivity(div: *const u8) -> Option<usize> {
+   let at = gpui::layout()?.div.interactivity;
+   // SAFETY: the caller's live `Div`, at the decoded field.
+   Some(unsafe { div.add(at).cast::<usize>().read_unaligned() }).filter(|&id| id != 0)
+}
+
+/// The elements of the children `SmallVec` at `children`, of two inline
+/// elements: the elements, or a heap pointer and length, then the capacity,
+/// which is the length while inline.
+///
+/// # Safety
+///
+/// `children` is a live `Div`'s children, no one else touches while the slice
+/// lives.
 #[expect(
    clippy::cast_ptr_alignment,
    reason = "a Div's children sit word-aligned in it"
 )]
-unsafe fn fill(root: *mut u8, before: Vec<RawAnyElement>, after: Vec<RawAnyElement>, hidden: bool) {
+const unsafe fn items<'a>(children: *mut u8) -> &'a mut [RawAnyElement] {
    const INLINE: usize = 2;
-   let Some(layout) = gpui::layout() else {
-      return;
-   };
-   // SAFETY: the caller's guarantee, at the decoded children offset.
-   let children = unsafe { root.add(layout.div.children) };
-   // SAFETY: `children` is the `SmallVec`; the elements it holds are live.
-   let items = || unsafe {
+   // SAFETY: the caller's `SmallVec`; the elements it holds are live.
+   unsafe {
       let capacity = children.add(8 * 8).cast::<usize>().read_unaligned();
       if capacity <= INLINE {
          std::slice::from_raw_parts_mut(children.cast::<RawAnyElement>(), capacity)
@@ -366,7 +399,50 @@ unsafe fn fill(root: *mut u8, before: Vec<RawAnyElement>, after: Vec<RawAnyEleme
             len,
          )
       }
+   }
+}
+
+/// The children of the `Div` at `div`, unless it is null.
+///
+/// # Safety
+///
+/// `div` is null or a live `Div` whose children no one changes while the
+/// slice lives.
+pub unsafe fn children<'a>(div: *mut u8) -> Option<&'a [RawAnyElement]> {
+   let layout = gpui::layout()?;
+   // SAFETY: the caller's live `Div`, at the decoded children offset.
+   (!div.is_null()).then(|| &*unsafe { items(div.add(layout.div.children)) })
+}
+
+/// Which of `children` holds the `Div` at `div` in its arena allocation, where
+/// a `Div` element keeps it: a `Stateful<Div>` is that `Div` and keeps it in
+/// the same place. A `Div` a component renders is in an allocation of its own.
+pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
+   let (_, offset) = div_shape()?;
+   children
+      .iter()
+      .position(|child| words(child)[1].wrapping_add(offset) == div.addr())
+}
+
+/// Puts `before` first and `after` last among `root`'s children, the rest
+/// hidden when `hidden`.
+///
+/// # Safety
+///
+/// `root` is a live `Div` no one else touches during the call.
+pub unsafe fn fill(
+   root: *mut u8,
+   before: Vec<RawAnyElement>,
+   after: Vec<RawAnyElement>,
+   hidden: bool,
+) {
+   let Some(layout) = gpui::layout() else {
+      return;
    };
+   // SAFETY: the caller's guarantee, at the decoded children offset.
+   let children = unsafe { root.add(layout.div.children) };
+   // SAFETY: `children` is the `SmallVec` of the caller's `Div`.
+   let items = || unsafe { items(children) };
    if hidden {
       for item in items() {
          // SAFETY: each element is moved out and its holder written back.

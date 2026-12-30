@@ -11,6 +11,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -28,6 +29,7 @@ use crate::{
       clears,
       regs_of,
       rows,
+      settings,
    },
    one,
    only,
@@ -61,13 +63,13 @@ impl MessageHeader {
          self
             .sites
             .iter()
-            .filter(|site| site.producer == producer)
+            .filter(|site| site.producer == Some(producer))
             .count()
       };
       self
          .sites
          .iter()
-         .map(|site| site.producer)
+         .filter_map(|site| site.producer)
          .max_by_key(|&producer| users(producer))
    }
 }
@@ -78,8 +80,9 @@ pub struct HeaderSite {
    pub site:     usize,
    /// The row builder making the call, itself or through a helper.
    pub builder:  usize,
-   /// The function whose result is the name wrapper.
-   pub producer: usize,
+   /// The function whose result is the name wrapper, when the builders don't
+   /// inline it.
+   pub producer: Option<usize>,
    /// The message id sits at this offset from the frame at the call: `rbp` on
    /// Win64, the stack pointer elsewhere.
    pub slot:     usize,
@@ -146,17 +149,76 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
    })
 }
 
+/// The icon headers draw on a timed out author, see [`timeout_icon`].
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimeoutIcon {
+   /// `icon(message id, app) -> element`.
+   pub build: usize,
+   /// Its call of translate for the tooltip's text.
+   pub text:  usize,
+}
+
+/// Locates [`TimeoutIcon`]: the function loading both the icon's element id
+/// template and the tooltip's key, which its next call translates.
+#[cfg(desktop_locators)]
+pub fn timeout_icon(ix: &Index<'_>) -> Found<TimeoutIcon> {
+   const ID: &[u8] = b"\x0dtimeout-icon-\xc0\x00";
+   const KEY: &[u8] = b"GUILD_COMMUNICATION_DISABLED_ICON_TOOLTIP_BODY";
+
+   let id = one("timeout icon template", &ix.text(ID))?;
+   let builders = ix.loaders(id..id + 1);
+   let build = only(
+      builders.iter().map(|func| func.start).collect(),
+      "timeout icon",
+   )?;
+   let build = ix.func(build)?;
+   let callers = build.callers().len();
+   if !(1..=MAX_HEADER_BUILDERS).contains(&callers) {
+      return Err(format!(
+         "the timeout icon has {callers} callers, not 1 to {MAX_HEADER_BUILDERS}"
+      ));
+   }
+   let key = ix
+      .text(KEY)
+      .into_iter()
+      .flat_map(|key| ix.loads_of(key..key + 1))
+      .map(|(site, _)| site)
+      .filter(|&site| {
+         ix.function(site)
+            .is_some_and(|func| func.start == build.start)
+      })
+      .collect::<Vec<_>>();
+   let key = only(key, "timeout tooltip key")?;
+   let (text, translate) = build
+      .steps()
+      .iter()
+      .filter(|step| step.at > key)
+      .find_map(|step| {
+         match step.op {
+            Op::Call(target) => Some((step.at, target)),
+            _ => None,
+         }
+      })
+      .ok_or("the timeout tooltip's key goes to no call")?;
+   settings::TRANSLATE.check(ix, "translate", translate)?;
+   Ok(TimeoutIcon {
+      build: build.start,
+      text,
+   })
+}
+
 /// Whether `func` wraps its second argument as a node child: a zero tag and
 /// the handle 8 bytes after it, both on the stack.
 fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
-   const HEAD: usize = 8;
+   const HEAD: usize = 16;
    let Some(child) = ix.isa.arg(1) else {
       return false;
    };
    let Ok(func) = ix.func(func) else {
       return false;
    };
-   let steps = func.head(HEAD);
+   let steps = func.leaf_steps().into_iter().take(HEAD).collect::<Vec<_>>();
    let regs = regs_of(ix, &steps);
    let stack = |at: usize, base: Reg| {
       match regs[at][usize::from(base)] {
@@ -227,6 +289,42 @@ fn frame_at(isa: Isa, regs: &Regs) -> Option<isize> {
    }
 }
 
+/// A name call `name_site` collects: `(call, producer, callers, frame)`, the
+/// frame from the builder's entry.
+type NameCall = (Step, Option<usize>, usize, Option<isize>);
+
+/// How many builders call `producer`, when only builders do.
+fn only_builders(ix: &Index<'_>, builders: &[usize], producer: usize) -> Option<usize> {
+   let callers = ix.func(producer).ok()?.flat_callers();
+   let only = !callers.is_empty()
+      && callers
+         .iter()
+         .all(|caller| builders.contains(&caller.start));
+   only.then_some(callers.len())
+}
+
+/// `(producer, callers)` for the producer only builders call whose result
+/// `reg` holds at `steps[at]`, through the node methods chained on it since.
+fn name_source(
+   ix: &Index<'_>,
+   steps: &[Step],
+   builders: &[usize],
+   at: usize,
+   reg: Reg,
+) -> Option<(usize, usize)> {
+   /// Build 101557 sets the name's style between the producer and the add.
+   const CHAIN: usize = 3;
+   let node = ix.isa.arg(0)?;
+   let (mut from, mut producer) = feeder(ix.isa, steps, at, reg)?;
+   for _ in 0..CHAIN {
+      if let Some(callers) = only_builders(ix, builders, producer) {
+         return Some((producer, callers));
+      }
+      (from, producer) = feeder(ix.isa, steps, from, node)?;
+   }
+   None
+}
+
 /// The one call, in `steps` (`builder`'s) or a helper only `builder` calls,
 /// adding what a producer called only by `builders` returned with
 /// `child_node`.
@@ -239,79 +337,22 @@ fn name_site(
    anchor: usize,
 ) -> Found<HeaderSite> {
    let isa = ix.isa;
-   let (Some(node), Some(child)) = (isa.arg(0), isa.arg(1)) else {
-      return Err("no argument registers".to_owned());
-   };
-   // How many builders call `producer`, when only builders do.
-   let only_builders = |producer: usize| {
-      let callers = ix.func(producer).ok()?.flat_callers();
-      let only = !callers.is_empty()
-         && callers
-            .iter()
-            .all(|caller| builders.contains(&caller.start));
-      only.then_some(callers.len())
-   };
-   // `(producer, callers)` for the producer whose result is `child` there.
-   let source = |at: usize| {
-      let (_, producer) = feeder(isa, steps, at, child)?;
-      Some((producer, only_builders(producer)?))
-   };
+   let child = isa.arg(1).ok_or("no argument registers")?;
    let regs = regs_of(ix, steps);
-   // `(call, producer, callers, frame)`, the frame from `builder`'s entry.
    let mut names = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       if step.op != Op::Call(child_node) {
          continue;
       }
-      if let Some((producer, callers)) = source(at) {
-         names.push((*step, producer, callers, frame_at(isa, &regs[at])));
+      if let Some((producer, callers)) = name_source(ix, steps, builders, at, child) {
+         names.push((*step, Some(producer), callers, frame_at(isa, &regs[at])));
       }
    }
-   // From build 2383 each builder hands the name second to a helper only it
-   // calls, which styles it and then adds it.
-   if names.is_empty() {
-      // An x86-64 call pushes the return address below the caller's stack.
-      let pushed = if matches!(isa, Isa::X86_64 { .. }) {
-         8
-      } else {
-         0
-      };
-      for (at, step) in steps.iter().enumerate() {
-         let Op::Call(helper) = step.op else {
-            continue;
-         };
-         let Ok(helper) = ix.func(helper) else {
-            continue;
-         };
-         let callers = helper.flat_callers();
-         if callers.is_empty() || callers.iter().any(|caller| caller.start != builder) {
-            continue;
-         }
-         let Some((producer, users)) = source(at) else {
-            continue;
-         };
-         let inner = helper.flat_steps();
-         let inner_regs = regs_of(ix, &inner);
-         let sp = match regs[at][usize::from(isa.sp())] {
-            Val::Stack(sp) => Some(sp - pushed),
-            _ => None,
-         };
-         for (site, call) in inner.iter().enumerate() {
-            if call.op != Op::Call(child_node) {
-               continue;
-            }
-            let adds_name = carries(isa, &inner, site, child, child)
-               || feeder(isa, &inner, site, child)
-                  .is_some_and(|(from, _)| carries(isa, &inner, from, child, node));
-            if adds_name {
-               let frame = sp
-                  .zip(frame_at(isa, &inner_regs[site]))
-                  .map(|(sp, at)| sp + at);
-               names.push((*call, producer, users, frame));
-            }
-         }
-      }
-   }
+   // From build 2383 each builder hands the name to a helper only it calls,
+   // which styles it and then adds it. On 101557 a builder also adds a
+   // producer's result only it calls, so the name is the result the most
+   // builders share.
+   names.extend(helper_names(ix, builder, steps, &regs, builders, child_node));
    // The display modes share the name's producer, Win64's third builder aside.
    let most = names
       .iter()
@@ -335,6 +376,76 @@ fn name_site(
       slot: usize::try_from(id - frame)
          .map_err(|_| format!("header message id below the frame ({id:#x})"))?,
    })
+}
+
+/// The calls adding the name in the helpers only `builder` calls: the builder
+/// hands a helper the name in an argument after the first, and the helper adds
+/// it with `child_node` directly or after one call taking it first.
+fn helper_names(
+   ix: &Index<'_>,
+   builder: usize,
+   steps: &[Step],
+   regs: &[Regs],
+   builders: &[usize],
+   child_node: usize,
+) -> Vec<NameCall> {
+   let isa = ix.isa;
+   let (Some(node), Some(child)) = (isa.arg(0), isa.arg(1)) else {
+      return Vec::new();
+   };
+   // An x86-64 call pushes the return address below the caller's stack.
+   let pushed = if matches!(isa, Isa::X86_64 { .. }) {
+      8
+   } else {
+      0
+   };
+   let mut names = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Call(helper) = step.op else {
+         continue;
+      };
+      let Ok(helper) = ix.func(helper) else {
+         continue;
+      };
+      let callers = helper.flat_callers();
+      if callers.is_empty() || callers.iter().any(|caller| caller.start != builder) {
+         continue;
+      }
+      // `(argument, producer, callers)` for each name the builder hands it.
+      let handed = (1..4)
+         .filter_map(|index| {
+            let arg = isa.arg(index)?;
+            let (producer, users) = name_source(ix, steps, builders, at, arg)?;
+            Some((arg, producer, users))
+         })
+         .collect::<Vec<_>>();
+      if handed.is_empty() {
+         continue;
+      }
+      let inner = helper.flat_steps();
+      let inner_regs = regs_of(ix, &inner);
+      let sp = match regs[at][usize::from(isa.sp())] {
+         Val::Stack(sp) => Some(sp - pushed),
+         _ => None,
+      };
+      for (site, call) in inner.iter().enumerate() {
+         if call.op != Op::Call(child_node) {
+            continue;
+         }
+         let fed = feeder(isa, &inner, site, child);
+         let adds = |arg: Reg| {
+            carries(isa, &inner, site, arg, child)
+               || fed.is_some_and(|(from, _)| carries(isa, &inner, from, arg, node))
+         };
+         let frame = sp
+            .zip(frame_at(isa, &inner_regs[site]))
+            .map(|(sp, at)| sp + at);
+         for &(_, producer, users) in handed.iter().filter(|&&(arg, ..)| adds(arg)) {
+            names.push((*call, Some(producer), users, frame));
+         }
+      }
+   }
+   names
 }
 
 /// Where the message id sits from the builder's entry stack pointer: the
@@ -386,7 +497,7 @@ fn node_svg(ix: &Index<'_>, child_node: usize) -> Found<NodeSvg> {
    let mut pushes = ix
       .call_sites(new)
       .into_iter()
-      .filter_map(|site| leaf_push(ix, &ix.function(site)?.flat_steps(), site, new))
+      .filter_map(|site| leaf_push(ix, &ix.function(site)?.leaf_steps(), site, new))
       .collect::<Vec<_>>();
    pushes.sort_unstable();
    pushes.dedup();
@@ -560,10 +671,10 @@ fn leaf_size(ix: &Index<'_>, push: usize, color: usize, outlined: bool) -> Found
                if !matches!(step.op, Op::Call(_)) {
                   return None;
                }
-               let ((Val::Imm(8), Val::Imm(size)) | (Val::Imm(size), Val::Imm(8))) =
-                  (regs[usize::from(first)], regs[usize::from(second)])
-               else {
-                  return None;
+               let size = match (regs[usize::from(first)], regs[usize::from(second)]) {
+                  (Val::Imm(8), Val::Imm(size)) | (Val::Imm(size), Val::Imm(8)) => size,
+                  (Val::Imm(size), _) if aligns_by_8(ix, step) => size,
+                  _ => return None,
                };
                usize::try_from(size)
                   .ok()
@@ -579,6 +690,23 @@ fn leaf_size(ix: &Index<'_>, push: usize, color: usize, outlined: bool) -> Found
       [] => Err("node SVG leaf size not found".to_owned()),
       _ => Err(format!("node SVG leaf sizes {sizes:#x?}")),
    }
+}
+
+/// Whether `call` goes to an allocator that takes only the size, which 2.0.3
+/// uses: a short function that passes alignment 8 to its failure path.
+fn aligns_by_8(ix: &Index<'_>, call: &Step) -> bool {
+   const SHORT: usize = 0x40;
+   let (Op::Call(callee), Some(first)) = (call.op, ix.isa.arg(0)) else {
+      return false;
+   };
+   let Some(callee) = ix.func(callee).ok().filter(|callee| callee.size() <= SHORT) else {
+      return false;
+   };
+   let steps = callee.steps();
+   steps
+      .iter()
+      .zip(&regs_of(ix, &steps))
+      .any(|(step, regs)| matches!(step.op, Op::Call(_)) && regs[usize::from(first)] == Val::Imm(8))
 }
 
 /// Discord's node text: a node of its own, colored, holding a text child.
@@ -600,8 +728,8 @@ pub struct NameStyle {
    pub typography:  usize,
    /// The name's text style, before a setting adds to it for bolder names.
    pub style:       u32,
-   /// `scale(px: f32) -> f32`, applying Discord's zoom to a size.
-   pub scale:       usize,
+   /// How Discord's zoom applies to a size.
+   pub scale:       Scale,
    /// `line_height(node, px: f32) -> node`.
    pub line_height: usize,
    /// The name's line height before `scale`, in px.
@@ -624,7 +752,7 @@ pub fn name_color(ix: &Index<'_>, header: &MessageHeader) -> Found<NameColor> {
    let mut producers = header
       .sites
       .iter()
-      .map(|site| site.producer)
+      .filter_map(|site| site.producer)
       .collect::<Vec<_>>();
    producers.sort_unstable();
    producers.dedup();
@@ -722,6 +850,10 @@ fn reads(ix: &Index<'_>, step: &Step) -> u32 {
       | Op::CmpMem { base, .. }
       | Op::TestMem { base, .. }
       | Op::Atomic { base, .. }
+      | Op::VecLoad { base, .. }
+      | Op::VecStore { base, .. }
+      | Op::VecLoadPair { base, .. }
+      | Op::VecStorePair { base, .. }
       | Op::Store {
          value: Value::Imm(_),
          base,
@@ -739,9 +871,26 @@ fn reads(ix: &Index<'_>, step: &Step) -> u32 {
       } => bit(base) | bit(first) | bit(second),
       Op::LoadIndexed { base, index, .. } => bit(base) | bit(index),
       Op::Cmp { reg, .. } => bit(reg),
-      Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Addr { .. } | Op::Imm { .. } | Op::Ret => 0,
-      Op::Global { .. } | Op::Other => u32::MAX,
+      Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Addr { .. } | Op::Imm { .. }
+      | Op::SetCond { .. } | Op::Ret => 0,
+      Op::Select { if_true, if_false, .. } => bit(if_true) | bit(if_false),
+      Op::Test { lhs, rhs, .. } | Op::Logic { lhs, src: rhs, .. } => {
+         match rhs {
+            Value::Reg(reg) => bit(lhs) | bit(reg),
+            Value::Imm(_) => bit(lhs),
+         }
+      },
+      Op::LogicMem { dst, base, .. } => bit(dst) | bit(base),
+      Op::Global { .. } | Op::VecGlobal { .. } | Op::Other => u32::MAX,
    }
+}
+
+/// Whether `steps` read `reg` before their first call.
+fn reads_before_call(ix: &Index<'_>, steps: &[Step], reg: Reg) -> bool {
+   steps
+      .iter()
+      .take_while(|step| !flow::calls(step))
+      .any(|step| reads(ix, step) & 1 << reg != 0)
 }
 
 /// Whether `func` calls or leaves before reading an argument register.
@@ -764,95 +913,184 @@ pub(crate) fn takes_nothing(ix: &Index<'_>, func: usize) -> bool {
    false
 }
 
-/// The calls `func` makes before its first return, a tail jump counting as
-/// the last.
-fn straight_calls(ix: &Index<'_>, func: usize) -> Vec<(usize, usize)> {
-   let Ok(func) = ix.func(func) else {
-      return Vec::new();
+/// Whether `func` converts its second argument into a stack slot with its
+/// first call and sets the node's color from that slot with its second, as
+/// the child pushes convert their argument before pushing it. The convert
+/// returns through the hidden return pointer, which arm64 passes apart from
+/// the arguments.
+fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
+   let isa = ix.isa;
+   let (Some(first), Some(color)) = (isa.arg(0), isa.arg(1)) else {
+      return false;
    };
+   let Ok(func) = ix.func(func) else {
+      return false;
+   };
+   let steps = func.flat_steps();
    let mut calls = Vec::new();
-   for step in func.steps() {
+   for (at, step) in steps.iter().enumerate() {
       match step.op {
-         Op::Call(callee) => calls.push((step.at, callee)),
+         Op::Call(callee) => calls.push((at, callee)),
          Op::Jump(target) if !(func.start..func.end).contains(&target) => {
-            calls.push((step.at, target));
+            calls.push((at, target));
             break;
          },
          Op::Ret => break,
          _ => {},
       }
    }
-   calls
-}
-
-/// Whether `func` converts its second argument into a stack slot with its
-/// first call and sets the node's color from that slot with its second, as
-/// the child pushes convert their argument before pushing it.
-fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
-   let (Some(node), Some(color)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return false;
-   };
-   let calls = straight_calls(ix, func);
-   let ([(convert, _), (set, callee)], Ok(func)) = (calls.as_slice(), ix.func(func)) else {
+   let [(convert, _), (set, callee)] = calls.as_slice() else {
       return false;
    };
    if *callee == push_child {
       return false;
    }
-   let steps = func.steps();
+   let into_arg = if isa.sret() == first { color } else { first };
    let regs = regs_of(ix, &steps);
-   let at = |site: usize| steps.iter().position(|step| step.at == site);
-   let (Some(convert), Some(set)) = (at(*convert), at(*set)) else {
-      return false;
-   };
-   let into = regs[convert][usize::from(node)];
-   carries(ix.isa, &steps, convert, color, color)
+   let into = regs[*convert][usize::from(isa.sret())];
+   // From build 101557 a text setter has the same shape, handing its setter
+   // a callback third.
+   let handed_code = isa
+      .arg(2)
+      .is_some_and(|third| matches!(regs[*set][usize::from(third)], Val::Addr(_)));
+   carries(isa, &steps, *convert, color, into_arg)
       && matches!(into, Val::Stack(_))
-      && regs[set][usize::from(color)] == into
+      && regs[*set][usize::from(color)] == into
+      && !handed_code
+}
+
+/// The node kind `steps` hand `push` in `kind_arg`, read where they call it
+/// since arm64 loads its page and offset apart.
+fn passed_kind(ix: &Index<'_>, steps: &[Step], push: usize, kind_arg: Reg) -> Option<usize> {
+   steps
+      .iter()
+      .zip(regs_of(ix, steps))
+      .find_map(|(step, regs)| {
+         match (step.op, regs[usize::from(kind_arg)]) {
+            (Op::Call(target) | Op::Jump(target), Val::Addr(kind)) if target == push => Some(kind),
+            _ => None,
+         }
+      })
+}
+
+/// The call in `steps`, `child_node`'s head, pushing the child it tagged on
+/// the stack.
+fn child_push<'ix>(ix: &'ix Index<'_>, steps: &[Step]) -> Found<Func<'ix>> {
+   let child = ix.isa.arg(1).ok_or("no argument registers")?;
+   let push = steps
+      .iter()
+      .zip(regs_of(ix, steps))
+      .find_map(|(step, regs)| {
+         match (step.op, regs[usize::from(child)]) {
+            (Op::Call(push) | Op::Jump(push), Val::Stack(_)) => Some(push),
+            _ => None,
+         }
+      })
+      .ok_or("child_node pushes no child")?;
+   ix.func(push)
+}
+
+/// The `push_text` among `pushes`, each `(start, size, whether it passes
+/// child_node's own kind)`; `kindless` builds push with no node kind.
+fn pick_push(pushes: &[(usize, usize, bool)], kindless: bool) -> Found<usize> {
+   let owns = pushes
+      .iter()
+      .filter(|&&(_, _, own)| own)
+      .map(|&(push, ..)| push)
+      .collect::<Vec<_>>();
+   let sized = |size: usize| pushes.iter().filter(|&&(_, other, _)| other == size).count();
+   // 100825 builds keep a copy of the push and its kind per crate, and none
+   // in child_node's: any copy works as long as they are all the one function.
+   if owns.is_empty() && pushes.windows(2).all(|pair| pair[0].1 == pair[1].1) {
+      pushes
+         .first()
+         .map(|&(push, ..)| push)
+         .ok_or_else(|| "node push_text matched 0 times".to_owned())
+   } else if kindless {
+      // From 101557 the copies are the size most pushes share.
+      let most = pushes.iter().map(|&(_, size, _)| sized(size)).max().unwrap_or(0);
+      let mut copies = pushes
+         .iter()
+         .filter(|&&(_, size, _)| most >= 2 && sized(size) == most)
+         .map(|&(push, size, _)| (size, push))
+         .collect::<Vec<_>>();
+      copies.dedup_by_key(|&mut (size, _)| size);
+      Ok(one("node push_text", &copies)?.1)
+   } else {
+      one("node push_text", &owns)
+   }
 }
 
 /// Locates [`NodeText`] from the header builders `header` found.
 ///
 /// `child_node` tags its child 0 and pushes it with one call; the text push
 /// tags its `SmolStr` 1 and pushes it with that same call, passing the same
-/// node kind. Every node the builders make opens a chain with `node_new`,
-/// which reads no argument, and each builder colors its timestamp with
-/// `text_color`.
+/// node kind or a copy of it. Every node the builders make opens a chain with
+/// `node_new`, which reads no argument, and each builder colors its timestamp
+/// with `text_color`.
 pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
    const HEAD: usize = 24;
+   const CHILD_HEAD: usize = 40;
    let isa = ix.isa;
-   let (Some(node), Some(kind_arg)) = (isa.arg(0), isa.arg(2)) else {
+   let (Some(node), Some(text_arg), Some(kind_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
       return Err("no argument registers".to_owned());
    };
    let child_node = ix.func(header.child_node)?;
-   let push_child = child_node.call(0)?;
-   let kind_of = |steps: &[Step]| {
-      steps.iter().find_map(|step| {
-         match step.op {
-            Op::Addr { reg, target } if reg == kind_arg => Some(target),
-            _ => None,
-         }
-      })
+   // arm64 builds pass the kind from an outlined stub both pushes share.
+   let head = |func: &Func<'_>| {
+      let mut steps = func.leaf_steps();
+      steps.truncate(HEAD);
+      steps
    };
-   let child_kind = kind_of(&child_node.head(HEAD)).ok_or("child_node passes no node kind")?;
+   // macOS x86-64 101557 copies the child twice before pushing it.
+   let mut child_head = child_node.leaf_steps();
+   child_head.truncate(CHILD_HEAD);
+   let push_child = child_push(ix, &child_head)?;
+   let kind_of = |steps: &[Step]| passed_kind(ix, steps, push_child.start, kind_arg);
+   // From build 101557 the push is no longer generic over the node kind.
+   let child_kind = kind_of(&child_head);
+   // (push, its size, whether it passes child_node's own kind rather than a
+   // copy)
    let pushes = push_child
       .flat_callers()
-      .filter(|func| {
-         let steps = func.head(HEAD);
+      .iter()
+      .filter_map(|func| {
+         let steps = head(func);
          let regs = regs_of(ix, &steps);
          let tags_text = steps.iter().zip(&regs).any(|(step, regs)| {
-            matches!(
-               step.op,
-               Op::Store { value: Value::Imm(1), base, offset: 0, size: 4 }
-                  if matches!(regs[usize::from(base)], Val::Stack(_))
-            )
+            let Op::Store {
+               value,
+               base,
+               offset,
+               size: 4,
+            } = step.op
+            else {
+               return false;
+            };
+            // arm64 101557 tags the text at an offset from the stack pointer.
+            let at_slot = offset == 0 || child_kind.is_none() && base == isa.sp();
+            at_slot
+               && flow::imm_of(value, regs) == Some(1)
+               && matches!(regs[usize::from(base)], Val::Stack(_))
          });
-         tags_text && kind_of(&steps) == Some(child_kind)
+         let kind = kind_of(&steps);
+         // Without a kind, the copies of `push_text` are the pushes reading
+         // the text from their second argument before any call.
+         let (own, copy) = match (kind, child_kind) {
+            (Some(kind), Some(child_kind)) => {
+               (kind == child_kind, same_kind(ix, kind, child_kind))
+            },
+            (None, None) => (false, reads_before_call(ix, &steps, text_arg)),
+            _ => (false, false),
+         };
+         (tags_text && (own || copy)).then_some((
+            func.start,
+            func.end - func.start,
+            own,
+         ))
       })
-      .iter()
-      .map(|func| func.start)
       .collect::<Vec<_>>();
-   let push = one("node push_text", &pushes)?;
+   let push = pick_push(&pushes, child_kind.is_none())?;
 
    let builders = builders(header);
    let ret = isa.ret();
@@ -896,11 +1134,122 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
    Ok(NodeText { new, color, push })
 }
 
+/// Whether node kinds `first` and `second` are copies of one function. arm64
+/// copies outline different instructions, so there they match when they
+/// make the same calls before returning.
+fn same_kind(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   if !matches!(ix.isa, Isa::Aarch64) {
+      return rows::same_code(ix, first, second);
+   }
+   let calls_of = |start: usize| {
+      let steps = ix.func(start).ok()?.flat_steps();
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      Some(
+         steps[..end]
+            .iter()
+            .filter_map(|step| {
+               match step.op {
+                  Op::Call(target) => Some(target),
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>(),
+      )
+   };
+   calls_of(first).is_some_and(|calls| !calls.is_empty() && Some(calls) == calls_of(second))
+}
+
+/// How Discord applies its zoom to a size in px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Scale {
+   /// `scale(px: f32) -> f32`.
+   Call(usize),
+   /// The same steps inlined at each size, as 2.0.101557 does: `px *
+   /// read(first)`, then times `read(second)` unless `skip_second()` answers
+   /// true. `read(setting: *const _) -> f32` reads a float setting and
+   /// `skip_second() -> bool` takes nothing.
+   Inline {
+      skip_second: usize,
+      read:        usize,
+      first:       usize,
+      second:      usize,
+   },
+}
+
+/// Discord's zoom alone, as `read(setting: *const _) -> f32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Zoom {
+   pub read:    usize,
+   pub setting: usize,
+}
+
+/// The first factor of `scale`. The one after it follows the chat font size,
+/// which the buttons Discord draws on media leave out.
+pub fn zoom(ix: &Index<'_>, scale: Scale) -> Found<Zoom> {
+   /// A getter is `arg0 = setting; jump read`, in a frame of its own in
+   /// 2.0.101321 for Intel macOS.
+   const GETTER: usize = 32;
+   let scale = match scale {
+      Scale::Call(scale) => scale,
+      Scale::Inline { read, first, .. } => {
+         return Ok(Zoom {
+            read,
+            setting: first,
+         });
+      },
+   };
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   // What the last of `steps` calls or jumps to, with the address the first
+   // argument holds by then.
+   let reads = |steps: &[Step]| {
+      let (last, before) = steps.split_last()?;
+      let (Op::Call(read) | Op::Jump(read)) = last.op else {
+         return None;
+      };
+      let set = before.iter().rfind(|step| {
+         step.writes & 1 << arg0 != 0
+            || matches!(step.op, Op::Jump(_) | Op::Branch(_))
+            || flow::calls(step)
+      })?;
+      match set.op {
+         Op::Addr { reg, target } if reg == arg0 => {
+            Some(Zoom {
+               read,
+               setting: target,
+            })
+         },
+         _ => None,
+      }
+   };
+   let steps = ix.func(scale)?.steps();
+   let factors = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Call(getter) = step.op else {
+            return None;
+         };
+         Some(reads(&steps[..=at]).or_else(|| {
+            let getter = ix.func(getter).ok().filter(|func| func.size() <= GETTER)?;
+            let steps = getter.steps();
+            let mut read = (0..steps.len()).filter_map(|at| reads(&steps[..=at]));
+            read.next().filter(|_| read.next().is_none())
+         }))
+      })
+      .collect::<Option<Vec<_>>>()
+      .ok_or("the scale calls more than settings")?;
+   let &first = factors.first().ok_or("the scale reads no setting")?;
+   if factors.iter().any(|factor| factor.read != first.read) {
+      return Err("the scale reads its settings in different ways".to_owned());
+   }
+   Ok(first)
+}
+
 /// Locates [`NameStyle`] in the header builders or the calls they make.
 ///
 /// The name builder picks its style as `reg += style; arg1 = reg; call
-/// typography`, then sets the line height by loading the height, calling
-/// `scale` and then `line_height`.
+/// typography`, then sets the line height by loading the height, scaling it
+/// ([`Scale`]) and calling `line_height`.
 pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
    let mut funcs = builders(header);
    for builder in builders(header) {
@@ -919,61 +1268,359 @@ pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
 
 /// The [`NameStyle`] `func` sets on a node, if it styles one as a name.
 fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
-   const PICK: usize = 12;
    const HEIGHT: usize = 48;
-   let arg1 = ix.isa.arg(1)?;
    let steps = ix.func(func).ok()?.steps();
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Offset { reg, base, offset } = step.op else {
+   (0..steps.len()).find_map(|at| {
+      let (style, call) = added_style(ix, &steps, at).or_else(|| helper_style(ix, &steps, at))?;
+      let Op::Call(typography) = steps[call].op else {
          return None;
       };
-      let style = u32::try_from(offset).ok().filter(|&style| style < 0x100)?;
-      if reg != base || reg == ix.isa.sp() {
-         return None;
-      }
-      let window = &steps[at + 1..steps.len().min(at + PICK)];
-      let call = window
-         .iter()
-         .position(|step| matches!(step.op, Op::Call(_)))?;
-      let moved = window[..call].iter().any(|step| {
+      let after = &steps[call + 1..steps.len().min(call + HEIGHT - 1)];
+      let (scale, height, rest) = called_scale(ix, after).or_else(|| inlined_scale(ix, after))?;
+      let line_height = rest.iter().find_map(|step| {
+         match step.op {
+            Op::Call(callee) => Some(callee),
+            _ => None,
+         }
+      })?;
+      Some(NameStyle {
+         typography,
+         style,
+         scale,
+         line_height,
+         height,
+      })
+   })
+}
+
+/// `reg += style; arg1 = reg; call typography` at `at`: the style and the
+/// call's index.
+fn added_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(u32, usize)> {
+   const PICK: usize = 12;
+   let arg1 = ix.isa.arg(1)?;
+   let Op::Offset { reg, base, offset } = steps[at].op else {
+      return None;
+   };
+   let style = u32::try_from(offset).ok().filter(|&style| style < 0x100)?;
+   if reg != base || reg == ix.isa.sp() {
+      return None;
+   }
+   let window = &steps[at + 1..steps.len().min(at + PICK)];
+   let call = window
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   window[..call]
+      .iter()
+      .any(|step| {
          step.op
             == Op::Move {
                dst: arg1,
                src: reg,
             }
-      });
-      let Op::Call(typography) = window[call].op else {
+      })
+      .then_some((style, at + 1 + call))
+}
+
+/// macOS x86-64 2.0.101557 outlines the add into `style(bold) = bold +
+/// style`, spills its answer and reloads it into `arg1` right before `call
+/// typography`: the style and the call's index.
+fn helper_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(u32, usize)> {
+   const SPILL: usize = 3;
+   const RELOAD: usize = 40;
+   const SHORT: usize = 16;
+   let (arg0, arg1, ret) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.ret());
+   let Op::Call(helper) = steps[at].op else {
+      return None;
+   };
+   let helper = ix
+      .func(helper)
+      .ok()
+      .filter(|helper| helper.size() <= SHORT)?;
+   let style = helper.steps().iter().find_map(|step| {
+      match step.op {
+         Op::Offset { reg, base, offset } if reg == ret && base == arg0 => {
+            u32::try_from(offset).ok().filter(|&style| style < 0x100)
+         },
+         _ => None,
+      }
+   })?;
+   let (spill, slot) = steps[at + 1..steps.len().min(at + 1 + SPILL)]
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 4,
+            } if value == ret => Some((base, offset)),
+            _ => None,
+         }
+      })?;
+   let reloads = &steps[at + 1..steps.len().min(at + RELOAD)];
+   let load = reloads.iter().position(|step| {
+      step.op
+         == Op::Load {
+            reg:    arg1,
+            base:   spill,
+            offset: slot,
+            size:   4,
+         }
+   })?;
+   matches!(reloads.get(load + 1)?.op, Op::Call(_)).then_some((style, at + 2 + load))
+}
+
+/// A line height in px between 8 and 64 at `target`.
+fn height_at(ix: &Index<'_>, target: usize) -> Option<f32> {
+   let height = f32::from_le_bytes(ix.image.read(target, 4)?.try_into().ok()?);
+   (8.0..=64.0).contains(&height).then_some(height)
+}
+
+/// `scale` called on a loaded height, and the steps after the call.
+fn called_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32, &'st [Step])> {
+   after.windows(2).enumerate().find_map(|(load, pair)| {
+      let (
+         Op::Global {
+            target,
+            store: false,
+         },
+         Op::Call(scale),
+      ) = (pair[0].op, pair[1].op)
+      else {
          return None;
       };
-      if !moved {
-         return None;
-      }
-      let after = &steps[at + 2 + call..steps.len().min(at + HEIGHT + call)];
-      after.windows(2).enumerate().find_map(|(load, pair)| {
-         let (
-            Op::Global {
-               target,
-               store: false,
+      Some((
+         Scale::Call(scale),
+         height_at(ix, target)?,
+         &after[load + 2..],
+      ))
+   })
+}
+
+/// [`Scale::Inline`] applied to a height, and the steps after it: `call
+/// skip_second`, `arg0 = first; call read`, a multiply by the height, then
+/// `arg0 = second; call read` behind a branch.
+fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32, &'st [Step])> {
+   const NEAR: usize = 8;
+   let arg0 = ix.isa.arg(0)?;
+   let setting = |steps: &[Step]| {
+      steps.windows(2).enumerate().find_map(|(at, pair)| {
+         match (pair[0].op, pair[1].op) {
+            (Op::Addr { reg, target }, Op::Call(read)) if reg == arg0 => {
+               Some((at + 2, target, read))
             },
-            Op::Call(scale),
-         ) = (pair[0].op, pair[1].op)
-         else {
-            return None;
-         };
-         let height = f32::from_le_bytes(ix.image.read(target, 4)?.try_into().ok()?);
-         let line_height = after[load + 2..].iter().find_map(|step| {
+            _ => None,
+         }
+      })
+   };
+   let near = |from: usize| &after[from.min(after.len())..after.len().min(from + NEAR)];
+   (0..after.len()).find_map(|at| {
+      let (used, first, read) = setting(&after[at..after.len().min(at + 2)])?;
+      let skip_second = after[at.saturating_sub(NEAR)..at]
+         .iter()
+         .rev()
+         .find_map(|step| {
             match step.op {
                Op::Call(callee) => Some(callee),
                _ => None,
             }
          })?;
-         (8.0..=64.0).contains(&height).then_some(NameStyle {
-            typography,
-            style,
-            scale,
-            line_height,
-            height,
-         })
-      })
+      let rest = at + used;
+      let height = near(rest).iter().find_map(|step| {
+         match step.op {
+            Op::Global {
+               target,
+               store: false,
+            } => height_at(ix, target),
+            _ => None,
+         }
+      })?;
+      let (used, second, again) = setting(near(rest))?;
+      (again == read).then_some((
+         Scale::Inline {
+            skip_second,
+            read,
+            first,
+            second,
+         },
+         height,
+         &after[rest + used..],
+      ))
    })
+}
+
+/// `node_style(&node) -> &mut StyleRefinement`, the style Discord's node
+/// setters write.
+///
+/// [`NodeText::color`] calls it, then stores a color's `Some` at the style's
+/// `text_color`. Linux has a second copy the header doesn't use.
+pub fn node_style(ix: &Index<'_>, text: &NodeText, text_color: usize) -> Found<usize> {
+   let ret = ix.isa.ret();
+   let offset = isize::try_from(text_color).map_err(|err| err.to_string())?;
+   let some = |value| {
+      Op::Store {
+         value,
+         base: ret,
+         offset,
+         size: 4,
+      }
+   };
+   let mut getters = Vec::new();
+   for setter in ix.func(text.color)?.calls() {
+      let Ok(setter) = ix.func(setter) else {
+         continue;
+      };
+      let steps = setter.steps();
+      if ix.isa == Isa::Aarch64 {
+         // macOS may call an outlined prologue first. Check every call
+         // whose result receives the tag through a temporary register.
+         getters.extend(steps.array_windows().filter_map(|[call, tag, store]| {
+            let Op::Call(getter) = call.op else {
+               return None;
+            };
+            let Op::Imm { reg, value: 1 } = tag.op else {
+               return None;
+            };
+            (reg != ret && store.op == some(Value::Reg(reg))).then_some(getter)
+         }));
+      } else {
+         // Skip padding after a call, but never a write to the return register.
+         let steps = steps
+            .iter()
+            .filter(|step| step.op != Op::Other || step.writes & (1 << ret) != 0);
+         let mut previous = Op::Other;
+         for step in steps {
+            if let Op::Call(getter) = previous
+               && step.op == some(Value::Imm(1))
+            {
+               getters.push(getter);
+            }
+            previous = step.op;
+         }
+      }
+   }
+   only(getters, "the node style getter")
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      Index,
+      Isa,
+      NodeText,
+      Scale,
+      Zoom,
+      node_style,
+      zoom,
+   };
+   use crate::index::test_image::{
+      BASE,
+      macho,
+   };
+
+   #[test]
+   fn rejects_distinct_style_getters_in_one_setter() {
+      // Two calls in the setter each store a tag at the same field of their result.
+      let locate = |second: u32| {
+         let words = [
+            0x9400_0002,
+            0xD65F_03C0,
+            0x9400_0007,
+            0x5280_0028,
+            0xB900_0808,
+            second,
+            0x5280_0028,
+            0xB900_0808,
+            0xD65F_03C0,
+            0xD65F_03C0,
+            0xD65F_03C0,
+         ];
+         let image = macho(words.into_iter().flat_map(u32::to_le_bytes).collect(), &[
+            1, 8, 28, 4,
+         ]);
+         let text = NodeText {
+            new:   0,
+            color: BASE,
+            push:  0,
+         };
+         node_style(&Index::new(&image, Isa::Aarch64), &text, 8)
+      };
+      assert_eq!(locate(0x9400_0004), Ok(BASE + 36));
+      assert!(locate(0x9400_0005).is_err());
+   }
+
+   #[test]
+   fn the_zoom_is_the_scales_first_setting() {
+      // The scale calls a getter for each setting, `lea rdi, setting; jmp read`.
+      let locate = |second_read: u8| {
+         let code = vec![
+            0xE8, 6, 0, 0, 0, // call 0x100B
+            0xE8, 13, 0, 0, 0, // call 0x1017
+            0xC3, //
+            0x48, 0x8D, 0x3D, 0xEE, 0, 0, 0, // lea rdi, [0x1100]
+            0xE9, 12, 0, 0, 0, // jmp 0x1023
+            0x48, 0x8D, 0x3D, 0xE2, 1, 0, 0, // lea rdi, [0x1200]
+            0xE9, second_read, 0, 0, 0, // jmp 0x1023
+            0xC3, 0xC3,
+         ];
+         let image = macho(code, &[1, 11, 12, 12, 1]);
+         zoom(
+            &Index::new(&image, Isa::X86_64 { win64: false }),
+            Scale::Call(BASE),
+         )
+      };
+      assert_eq!(
+         locate(0),
+         Ok(Zoom {
+            read:    BASE + 0x23,
+            setting: BASE + 0x100,
+         })
+      );
+      assert!(locate(1).is_err());
+      let inline = Scale::Inline {
+         skip_second: 1,
+         read:        2,
+         first:       3,
+         second:      4,
+      };
+      let image = macho(vec![0xC3], &[1]);
+      assert_eq!(
+         zoom(&Index::new(&image, Isa::X86_64 { win64: true }), inline),
+         Ok(Zoom {
+            read:    2,
+            setting: 3,
+         })
+      );
+   }
+
+   #[test]
+   fn a_getter_may_drop_its_frame_before_it_reads() {
+      let locate = |pop: u8| {
+         let code = vec![
+            0xE8, 6, 0, 0, 0, // call 0x100B
+            0xE8, 18, 0, 0, 0, // call 0x101C
+            0xC3, //
+            0x55, 0x48, 0x89, 0xE5, // push rbp; mov rbp, rsp
+            0x48, 0x8D, 0x3D, 0xEA, 0, 0, 0, // lea rdi, [0x1100]
+            pop, 0xE9, 17, 0, 0, 0, // pop; jmp 0x102D
+            0x55, 0x48, 0x89, 0xE5, // push rbp; mov rbp, rsp
+            0x48, 0x8D, 0x3D, 0xD9, 1, 0, 0, // lea rdi, [0x1200]
+            pop, 0xE9, 0, 0, 0, 0, // pop; jmp 0x102D
+            0xC3,
+         ];
+         let image = macho(code, &[1, 11, 17, 17]);
+         zoom(
+            &Index::new(&image, Isa::X86_64 { win64: false }),
+            Scale::Call(BASE),
+         )
+      };
+      assert_eq!(
+         locate(0x5D), // rbp
+         Ok(Zoom {
+            read:    BASE + 0x2D,
+            setting: BASE + 0x100,
+         })
+      );
+      assert!(locate(0x5F).is_err()); // rdi, which held the setting
+   }
 }

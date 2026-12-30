@@ -1,6 +1,6 @@
 // hooks libdiscord_gateway's SocketSink::start_send vtable slot for
-// phoenix.gateway.onSend, and its streams' poll_next to hand the gateway frames
-// Discord never sent
+// phoenix.gateway.onSend, and its streams' poll_next to hand the gateway the
+// events plugins enqueue
 
 use std::{
    collections::VecDeque,
@@ -38,6 +38,7 @@ use phoenix_sigs::{
    },
 };
 use serde::Serialize;
+use serde_json::value::RawValue;
 
 use crate::{
    discord::{
@@ -75,12 +76,32 @@ type PollNextFn = unsafe extern "C" fn(*mut RawWsMessage, *mut c_void, *mut c_vo
 const POLL_NEXT_DETOURS: [PollNextFn; 2] = [poll_next_detour::<0>, poll_next_detour::<1>];
 static POLL_NEXT: [OnceLock<PollNextFn>; 2] = [OnceLock::new(), OnceLock::new()];
 
-// a frame queued while no socket is open must not land on the next one's
-// handshake
-const FRAME_TTL: Duration = Duration::from_secs(10);
+// heartbeat acks wake each gateway stream about every 41 s, so one quiet for
+// longer is closed
+const STREAM_IDLE: Duration = Duration::from_secs(120);
 
-static FRAMES: Mutex<VecDeque<(Instant, String)>> = Mutex::new(VecDeque::new());
-static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+/// A frame for each stream open when it was queued. Desktop opens a gateway
+/// per signed-in account, and nothing here tells which account a frame is
+/// for, so every one gets it, and the others ignore a nonce they never sent.
+struct Frame {
+   /// A frame queued while no socket is open must not land on the next one's
+   /// handshake, nor outlive its queue entry in `phoenix_runtime::gateway`.
+   expires: Instant,
+   text:    String,
+   streams: Vec<usize>,
+}
+
+struct Stream {
+   at:            usize,
+   polled:        Instant,
+   waker:         Waker,
+   /// Set when the last poll returned an injected frame so the next poll yields
+   /// to the real socket instead of starving it.
+   injected_last: bool,
+}
+
+static FRAMES: Mutex<VecDeque<Frame>> = Mutex::new(VecDeque::new());
+static STREAMS: Mutex<Vec<Stream>> = Mutex::new(Vec::new());
 
 #[derive(Serialize)]
 struct Dispatch<'a, T> {
@@ -194,31 +215,91 @@ fn install_recv(image: &Image<'static>, located: Found<GatewayRecv>, can_alloc: 
    }
 }
 
-/// Hands the gateway a dispatch frame for `event` as if Discord sent it. It
-/// carries no sequence number, so heartbeats and resumes keep Discord's.
-pub fn inject(event: &str, data: &impl Serialize) {
+/// Hands each open gateway a dispatch frame for `event` with `data` as its
+/// `d`, until `expires`. It carries no sequence number, so heartbeats and
+/// resumes keep Discord's.
+pub fn inject_raw(event: &str, data: &str, expires: Instant) {
    if POLL_NEXT[0].get().is_none() {
-      log::warn!("gateway receive: not hooked, {event} dropped");
       return;
    }
-   let frame = Dispatch {
+   let Ok(raw) = RawValue::from_string(data.to_owned()) else {
+      return;
+   };
+   if let Ok(frame) = encode_dispatch(event, &raw) {
+      queue_frame(frame, expires);
+   }
+}
+
+fn encode_dispatch(event: &str, data: &impl Serialize) -> serde_json::Result<String> {
+   serde_json::to_string(&Dispatch {
       op: 0,
       s:  None,
       t:  event,
       d:  data,
-   };
-   let Ok(frame) = serde_json::to_string(&frame) else {
-      return;
-   };
+   })
+}
 
-   FRAMES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push_back((Instant::now(), frame));
-   let waker = WAKER.lock().unwrap_or_else(PoisonError::into_inner).clone();
-   if let Some(waker) = waker {
+fn queue_frame(frame: String, expires: Instant) {
+   let open = {
+      let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+      streams.retain(|stream| stream.polled.elapsed() < STREAM_IDLE);
+      streams
+         .iter()
+         .map(|stream| (stream.at, stream.waker.clone()))
+         .collect::<Vec<_>>()
+   };
+   if open.is_empty() {
+      return;
+   }
+   {
+      let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+      prune_frames(&mut frames, Instant::now());
+      frames.push_back(Frame {
+         expires,
+         text: frame,
+         streams: open.iter().map(|(at, _)| *at).collect(),
+      });
+   }
+   for (_, waker) in open {
       waker.wake();
    }
+}
+
+fn record_poll(streams: &mut Vec<Stream>, at: usize, waker: &Waker, now: Instant) -> bool {
+   if let Some(stream) = streams.iter_mut().find(|stream| stream.at == at) {
+      stream.polled = now;
+      if !stream.waker.will_wake(waker) {
+         stream.waker.clone_from(waker);
+      }
+      std::mem::replace(&mut stream.injected_last, false)
+   } else {
+      streams.retain(|stream| now.saturating_duration_since(stream.polled) < STREAM_IDLE);
+      streams.push(Stream {
+         at,
+         polled: now,
+         waker: waker.clone(),
+         injected_last: false,
+      });
+      false
+   }
+}
+
+fn prune_frames(frames: &mut VecDeque<Frame>, now: Instant) {
+   frames.retain(|frame| now < frame.expires && !frame.streams.is_empty());
+}
+
+fn has_pending_frame(frames: &mut VecDeque<Frame>, at: usize, now: Instant) -> bool {
+   prune_frames(frames, now);
+   frames.iter().any(|frame| frame.streams.contains(&at))
+}
+
+fn take_frame(frames: &mut VecDeque<Frame>, at: usize, now: Instant) -> Option<String> {
+   prune_frames(frames, now);
+   frames.iter_mut().find_map(|frame| {
+      let index = frame.streams.iter().position(|&stream| stream == at)?;
+      frame.streams.swap_remove(index);
+      Some(frame.text.clone())
+   })
 }
 
 unsafe extern "C" fn poll_next_detour<const STREAM: usize>(
@@ -233,23 +314,38 @@ unsafe extern "C" fn poll_next_detour<const STREAM: usize>(
    let injected = panic::catch_unwind(AssertUnwindSafe(|| {
       // SAFETY: cx is the poll's &mut Context, whose first word is its &Waker.
       let waker = unsafe { &**cx.cast::<*const Waker>() };
-      let mut saved = WAKER.lock().unwrap_or_else(PoisonError::into_inner);
-      if !saved.as_ref().is_some_and(|known| known.will_wake(waker)) {
-         *saved = Some(waker.clone());
+      let at = this.addr();
+      let yield_to_real = {
+         let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+         record_poll(&mut streams, at, waker, Instant::now())
+      };
+      if yield_to_real {
+         let pending = {
+            let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+            has_pending_frame(&mut frames, at, Instant::now())
+         };
+         if pending {
+            waker.wake_by_ref();
+         }
+         return false;
       }
-      drop(saved);
-
       let frame = {
          let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
-         frames.retain(|(at, _)| at.elapsed() < FRAME_TTL);
-         frames.pop_front()
+         take_frame(&mut frames, at, Instant::now())
       };
-      let Some((_, frame)) = frame else {
+      let Some(frame) = frame else {
          return false;
       };
       // SAFETY: out is the caller's Poll<Option<WsMessage>> slot, and
       // Ready(Some(Text)) shares WsMessage's layout.
-      unsafe { write_host_text(out, frame.as_bytes()) }
+      let written = unsafe { write_host_text(out, frame.as_bytes()) };
+      if written {
+         let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+         if let Some(stream) = streams.iter_mut().find(|stream| stream.at == at) {
+            stream.injected_last = true;
+         }
+      }
+      written
    }))
    .unwrap_or_else(|_| {
       log::error!("gateway receive: poll_next_detour panicked");
@@ -389,3 +485,4 @@ unsafe fn replace_host_string(vec: &mut RawVec, new_bytes: &[u8], installed: &In
    vec.ptr = new_ptr;
    vec.len = new_len;
 }
+

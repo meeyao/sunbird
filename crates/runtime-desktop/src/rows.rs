@@ -23,6 +23,19 @@ type Seen = (usize, Option<Arc<str>>);
 static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_MESSAGES)));
 
+// TapTap needs the author even when no plugin decorates messages.
+fn needs_message() -> bool {
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+   if crate::role_colors::reads_rows() {
+      return true;
+   }
+   crate::context_menu::active(phoenix_runtime::MenuTarget::MessageToolbar) != 0
+      || crate::double_click::active()
+      || crate::accessories::active()
+      || crate::members::HEADERS.active()
+      || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MessageReactions)
+}
+
 /// Notes the message a row is about to render. It is serialized once per
 /// allocation: an edit replaces the shared `Message`, so a new address means
 /// new content.
@@ -31,7 +44,12 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
 ///
 /// `message` points to the live `Message` the row renders, for the call.
 pub unsafe fn rendering(message: *const u8, id: u64) {
-   if !crate::accessories::active() && !crate::members::HEADERS.active() {
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the caller's guarantee.
+   if let Some(channel) = unsafe { crate::context_menu::channel_of(message) } {
+      crate::double_click::pane::note_channel(id, channel);
+   }
+   if !needs_message() {
       return;
    }
    let at = message.addr();
@@ -43,13 +61,50 @@ pub unsafe fn rendering(message: *const u8, id: u64) {
    }
    // SAFETY: the caller's guarantee.
    let json: Option<Arc<str>> = unsafe { crate::message::json(message, id) }.map(Into::into);
-   LIVE.write()
-      .unwrap_or_else(PoisonError::into_inner)
-      .insert(id, (at, json.clone()));
+   note(id, at, json.clone());
    crate::headers::rendered(id, json.as_deref());
+}
+
+/// Keeps the `json` of the allocation `at` that message `id`'s row shows, in
+/// place of what a menu opened on it before held.
+pub fn note(id: u64, at: usize, json: Option<Arc<str>>) {
+   let known = json.is_some();
+   LIVE
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(id, (at, json));
+   if known {
+      crate::context_menu::forget_message(id);
+   }
+}
+
+/// The channel of message `id`, whose row renders or did.
+#[cfg(x86_desktop)]
+pub fn channel(id: u64) -> Option<u64> {
+   #[derive(serde::Deserialize)]
+   struct Placed {
+      channel_id: String,
+   }
+   serde_json::from_str::<Placed>(&json(id)?)
+      .ok()?
+      .channel_id
+      .parse()
+      .ok()
 }
 
 /// The JSON of message `id` as its row last rendered it.
 pub fn json(id: u64) -> Option<Arc<str>> {
    LIVE.read().ok()?.get(id)?.1.clone()
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn double_taps_alone_need_the_message() {
+      assert!(!super::needs_message());
+      crate::double_click::set_wasm_active(true);
+      let needed = super::needs_message();
+      crate::double_click::set_wasm_active(false);
+      assert!(needed);
+   }
 }

@@ -13,6 +13,7 @@ memchr            = { workspace = true }
 phoenix-hook      = { workspace = true }
 phoenix-runtime   = { workspace = true }
 phoenix-sigs      = { workspace = true }
+phoenix-themes    = { workspace = true }
 phoenix-ui-mobile = { workspace = true }
 phoenix-wire      = { workspace = true }
 rquickjs          = { workspace = true }
@@ -26,7 +27,8 @@ patcher = { workspace = true }
 sha2    = { default-features = false, version = "0.11" }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-phoenix-runtime = { features = [ "sqlite" ], workspace = true }
+phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
+security-framework = { workspace = true }
 
 [lints]
 workspace = true

@@ -19,6 +19,7 @@ use std::{
       Path,
       PathBuf,
    },
+   sync::OnceLock,
    thread,
 };
 
@@ -35,6 +36,8 @@ const UPDATE_APK: &str = "phoenix-update.apk";
 /// Where a Discord update waits, apart from the loader's so neither updater
 /// overwrites what the other handed to the installer.
 pub const DISCORD_UPDATE_APK: &str = "discord-update.apk";
+/// Where the APK with another launcher icon waits, apart for the same reason.
+pub const ICON_UPDATE_APK: &str = "icon-update.apk";
 
 /// Named as `loader_crcs` lists it, without the `plugins/` prefix.
 const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
@@ -45,6 +48,8 @@ const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
    "libphoenix-android-arm64.so"
 };
 const ELF: &[u8] = b"\x7fELF";
+/// How an APK signed with another key gets a newer loader.
+pub const REPATCH: &str = "repatch Discord in the app that installed it";
 
 /// Stages `update`'s plugins for loader `version`, then installs it.
 pub fn install(slot: Slot, version: &str, update: &Update) {
@@ -78,6 +83,9 @@ fn self_update(
    slot: &Slot,
    loader: impl FnOnce() -> Result<patcher::Library, String>,
 ) -> Result<(), String> {
+   if !sunbird_signed() {
+      return Err(format!("Signed with another key, {REPATCH}"));
+   }
    slot.step("Downloading loader...");
    let _ = crate::picker::toast("Downloading Sunbird update...");
 
@@ -105,13 +113,32 @@ fn listed(version: &str, update: &Update) -> Result<patcher::Library, String> {
 
 /// The site's loader for this phone's ABI, whatever version it is.
 pub fn download() -> Result<patcher::Library, String> {
-   let url = format!("{}plugins/{LOADER_ASSET}", update::ASSETS);
+   let url = format!("{}plugins/{LOADER_ASSET}", update::assets());
    let bytes =
       phoenix_runtime::fetch::get(&url).map_err(|err| format!("Download failed: {err}"))?;
    if !bytes.starts_with(ELF) || memmem::find(&bytes, b"phoenix-version:").is_none() {
       return Err("Downloaded loader is invalid".to_owned());
    }
    library(bytes)
+}
+
+/// Whether the installed APK is signed with Sunbird's key. Android refuses an
+/// update signed with another key than the installed one, and Morphe Manager
+/// signs with the user's own.
+pub fn sunbird_signed() -> bool {
+   static SIGNED: OnceLock<bool> = OnceLock::new();
+   *SIGNED.get_or_init(|| {
+      let signed = crate::host::base_apk()
+         .map_err(|err| err.to_string())
+         .and_then(|base| {
+            let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
+            patcher::signed_by_sunbird(map.bytes()).map_err(|err| err.to_string())
+         });
+      signed.unwrap_or_else(|err| {
+         log::warn!("reading the APK's signer: {err}");
+         true
+      })
+   })
 }
 
 fn library(bytes: Vec<u8>) -> Result<patcher::Library, String> {
@@ -129,7 +156,7 @@ pub fn update_path(name: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether the app runs from split APKs, which sit next to `base`.
-fn installed_from_splits(base: &str) -> bool {
+pub fn installed_from_splits(base: &str) -> bool {
    Path::new(base)
       .parent()
       .and_then(|dir| fs::read_dir(dir).ok())
@@ -148,7 +175,7 @@ fn installed_from_splits(base: &str) -> bool {
 /// Writes `base` with `loader` swapped in and signed to `path`.
 fn write_update(base: &str, loader: &patcher::Library, path: &Path) -> Result<(), String> {
    let map = crate::host::Map::open(base).map_err(|err| format!("{base}: {err}"))?;
-   let apk = patcher::swap_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
+   let apk = patcher::swap_installed_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
    write_apk(&apk, path)
 }
 
@@ -167,7 +194,7 @@ pub fn write_apk(apk: &patcher::Apk<'_>, path: &Path) -> Result<(), String> {
 pub fn forget_update(files: &Path) {
    let real = crate::install::files_dir().filter(|real| real != files);
    for dir in [Some(files), real.as_deref()].into_iter().flatten() {
-      for name in [UPDATE_APK, DISCORD_UPDATE_APK] {
+      for name in [UPDATE_APK, DISCORD_UPDATE_APK, ICON_UPDATE_APK] {
          let _ = fs::remove_file(dir.join(name));
       }
    }

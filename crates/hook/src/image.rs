@@ -58,30 +58,33 @@ pub(crate) fn absolute_jump(to: usize) -> [u8; ABSOLUTE_JUMP_LEN] {
    jump
 }
 
-/// `len` fresh read-write-execute bytes at `at`, or anywhere when `at` is 0.
-#[cfg(windows)]
+#[cfg(any(windows, x86_desktop))]
 pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
+   alloc_code(at, len, true)
+}
+
+#[cfg(windows)]
+fn alloc_code(at: usize, len: usize, executable: bool) -> Option<usize> {
    // SAFETY: asks for a fresh mapping at a free address, or fails.
    let page = unsafe {
       win32::VirtualAlloc(
          at as *const c_void,
          len,
          win32::MEM_COMMIT_RESERVE,
-         win32::PAGE_EXECUTE_READWRITE,
+         if executable { win32::PAGE_EXECUTE_READWRITE } else { win32::PAGE_READWRITE },
       )
    };
    (!page.is_null()).then_some(page as usize)
 }
 
-/// `len` fresh read-write-execute bytes, near `at` when the kernel can.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
-pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
+#[cfg(all(unix, x86_desktop))]
+fn alloc_code(at: usize, len: usize, executable: bool) -> Option<usize> {
    // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
    let page = unsafe {
       libc::mmap(
          at as *mut c_void,
          len,
-         libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+         libc::PROT_READ | libc::PROT_WRITE | if executable { libc::PROT_EXEC } else { 0 },
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
          -1,
          0,
@@ -90,14 +93,13 @@ pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    (page != libc::MAP_FAILED).then_some(page as usize)
 }
 
-/// Releases a mapping [`alloc_exec`] made at the wrong place.
-#[cfg(all(windows, target_arch = "x86_64"))]
-const fn free_exec(_: usize, _: usize) {
-   // `VirtualAlloc` at an address places the memory there or fails.
+#[cfg(all(windows, x86_desktop))]
+fn free_exec(addr: usize, _: usize) {
+   // SAFETY: the unreferenced allocation is released in full at its base.
+   unsafe { win32::VirtualFree(addr as *mut c_void, 0, win32::MEM_RELEASE) };
 }
 
-/// Releases a mapping [`alloc_exec`] made at the wrong place: the kernel takes
-/// the address as a hint and maps elsewhere when it is taken.
+/// Release an unused island, including one mapped out of reach.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 fn free_exec(addr: usize, len: usize) {
    // SAFETY: unmaps the fresh mapping nothing else uses.
@@ -214,6 +216,11 @@ pub struct Image<'a> {
    pub arm_exidx:       Option<(usize, usize)>,
    /// PE64 exception directory, the function table on Windows.
    pub pdata:           Option<Pdata>,
+   /// The PE load config's CFG dispatch slot, which every guarded indirect
+   /// call goes through with its target in `rax`. A file's slot holds a
+   /// `jmp rax` in the image, and the loader of a process with CFG on points
+   /// it into ntdll.
+   pub guard_dispatch:  Option<usize>,
    /// Width of a pointer in this image, 4 for 32-bit and 8 for 64-bit. A file
    /// parsed offline keeps the target's width, not the host's.
    pub pointer_width:   usize,
@@ -242,52 +249,101 @@ static SEARCH_THREADS: LazyLock<usize> =
 #[derive(Default)]
 pub struct DataHits(std::sync::Mutex<HashMap<Box<[u8]>, Vec<usize>>>);
 
-/// Where an image's `LC_FUNCTION_STARTS` data sits, decoded on first use, since
-/// dyld reports hundreds of images and only the target is ever searched.
+/// Where an image's `LC_FUNCTION_STARTS` data sits.
+///
+/// Lookups decode it in place from a sparse index: the full list is 1.2
+/// million addresses for Discord, 10 MB that would otherwise stay resident
+/// for the whole run.
 pub struct FunctionStarts {
    /// Address of the ULEB128 deltas, readable through [`Image::read`].
    pub data: usize,
    pub len:  usize,
    /// `__TEXT`'s address, which the first delta counts from.
    pub text: usize,
-   decoded:  std::sync::OnceLock<Vec<usize>>,
+   /// Every [`Self::STRIDE`]th start with the offset of the delta after it.
+   index:    std::sync::OnceLock<Vec<(usize, usize)>>,
+}
+
+/// Decodes starts from a position in the delta list.
+struct Starts<'a> {
+   bytes: &'a [u8],
+   pos:   usize,
+   at:    usize,
+}
+
+impl Iterator for Starts<'_> {
+   type Item = usize;
+
+   fn next(&mut self) -> Option<usize> {
+      let (mut delta, mut shift) = (0usize, 0u32);
+      loop {
+         let &byte = self.bytes.get(self.pos)?;
+         self.pos += 1;
+         delta |= usize::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
+         shift += 7;
+         if byte & 0x80 == 0 {
+            break;
+         }
+      }
+      // A zero delta ends the list; the rest is padding.
+      if delta == 0 {
+         self.pos = self.bytes.len();
+         return None;
+      }
+      self.at = self.at.wrapping_add(delta);
+      Some(self.at)
+   }
 }
 
 impl FunctionStarts {
+   /// A lookup decodes at most this many deltas past its index entry.
+   const STRIDE: usize = 64;
+
    #[must_use]
    pub const fn new(data: usize, len: usize, text: usize) -> Self {
       Self {
          data,
          len,
          text,
-         decoded: std::sync::OnceLock::new(),
+         index: std::sync::OnceLock::new(),
       }
    }
 
-   /// The sorted starts, empty when the data is not mapped.
-   fn starts(&self, image: &Image<'_>) -> &[usize] {
-      self.decoded.get_or_init(|| {
-         let Some(bytes) = image.read(self.data, self.len) else {
-            return Vec::new();
-         };
-         let mut starts = Vec::new();
-         let (mut at, mut delta, mut shift) = (self.text, 0usize, 0u32);
-         for &byte in bytes {
-            delta |= usize::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
-            shift += 7;
-            if byte & 0x80 != 0 {
-               continue;
-            }
-            // A zero delta ends the list; the rest is padding.
-            if delta == 0 {
-               break;
-            }
-            at = at.wrapping_add(delta);
-            starts.push(at);
-            (delta, shift) = (0, 0);
+   /// The sorted starts, none when the data is not mapped.
+   fn all<'a>(&self, image: &'a Image<'_>) -> Starts<'a> {
+      Starts {
+         bytes: image.read(self.data, self.len).unwrap_or_default(),
+         pos:   0,
+         at:    self.text,
+      }
+   }
+
+   /// The last start at or below `addr`, and the start after it.
+   fn around(&self, image: &Image<'_>, addr: usize) -> Option<(usize, Option<usize>)> {
+      let index = self.index.get_or_init(|| {
+         let mut starts = self.all(image);
+         let mut index = Vec::new();
+         while let Some(start) = starts.next() {
+            index.push((start, starts.pos));
+            starts.nth(Self::STRIDE - 2);
          }
-         starts
-      })
+         index
+      });
+      let slot = index
+         .partition_point(|&(start, _)| start <= addr)
+         .checked_sub(1)?;
+      let (mut start, pos) = index[slot];
+      let mut rest = Starts {
+         pos,
+         at: start,
+         ..self.all(image)
+      };
+      loop {
+         match rest.next() {
+            Some(next) if next <= addr => start = next,
+            next => return Some((start, next)),
+         }
+      }
    }
 }
 
@@ -418,6 +474,7 @@ impl Image<'static> {
                eh_frame_hdr: None,
                arm_exidx: None,
                pdata: None,
+               guard_dispatch: None,
                pointer_width: size_of::<usize>(),
                function_starts,
                data_hits: DataHits::default(),
@@ -457,10 +514,43 @@ impl Image<'static> {
          // page.
          return unsafe { swap_code(writes, page_size, &restore) };
       }
+      let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
+      // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+      unsafe { swap_protected(writes, page_size, &restore, |_| {}) }
+   }
+}
+
+#[cfg(target_vendor = "apple")]
+/// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
+/// values the slots held. Read-only pages are made writable for the write and
+/// get their protection back afterwards.
+///
+/// # Safety
+///
+/// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
+/// either value.
+pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+   // SAFETY: sysconf has no preconditions.
+   let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16384);
+   let mut pages = writes.iter().map(|&(slot, _)| slot & !(page_size - 1)).collect::<Vec<usize>>();
+   pages.sort_unstable();
+   pages.dedup();
+   let restore = pages
+      .iter()
+      .map(|&page| {
+         region_protection(page)
+            .map(|prot| (page, prot))
+            .ok_or(crate::Error::Unmapped { addr: page })
+      })
+      .collect::<Result<Vec<_>, _>>()?;
+   if restore.iter().any(|&(_, prot)| prot & libc::PROT_EXEC != 0) {
       // SAFETY: forwarded from the caller, and `restore` holds each slot's
       // page.
-      unsafe { swap_protected(writes, page_size, &restore) }
+      return unsafe { swap_code(writes, page_size, &restore) };
    }
+   let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
+   // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+   unsafe { swap_protected(writes, page_size, &restore, |_| {}) }
 }
 
 /// [`swap_protected`] for code pages. A signed image's `__TEXT` never takes
@@ -651,39 +741,99 @@ fn region_protection(addr: usize) -> Option<c_int> {
    (status == 0 && start <= addr && addr - start < size).then_some(info[0])
 }
 
-/// Swaps each `(slot, value)` pair with every page in `restore` made writable,
-/// then gives each page its protection back. A page that stays writable after
-/// a failed restore is left that way, since the swap has already landed.
+/// Original permissions of a page whose write landed but whose restore failed.
+/// Only the writer can create one, and it cannot change the saved permissions.
+#[cfg(any(unix, windows))]
+pub struct PageProtection {
+   page: usize,
+   size: usize,
+   #[cfg(unix)]
+   prot: c_int,
+   #[cfg(windows)]
+   prot: u32,
+}
+
+#[cfg(any(unix, windows))]
+impl PageProtection {
+   fn apply(&self) -> Result<(), crate::Error> {
+      #[cfg(unix)]
+      // SAFETY: the writer or retry caller keeps the original page mapped.
+      let ok = unsafe { libc::mprotect(self.page as *mut c_void, self.size, self.prot) } == 0;
+      #[cfg(windows)]
+      let ok = {
+         let mut ignored = 0;
+         // SAFETY: as above. VirtualProtect writes the previous flags into ignored.
+         unsafe {
+            win32::VirtualProtect(
+               self.page as *mut c_void,
+               self.size,
+               self.prot,
+               &raw mut ignored,
+            ) != 0
+         }
+      };
+      if ok {
+         Ok(())
+      } else {
+         Err(crate::Error::Protect {
+            addr:   self.page,
+            source: std::io::Error::last_os_error(),
+         })
+      }
+   }
+
+   // Before any write, a failed rollback is the more urgent error. Still
+   // restore every page even when one refuses.
+   fn rollback(self, error: &mut crate::Error, failed: &mut impl FnMut(Self)) {
+      if let Err(err) = self.apply().or_else(|_| self.apply()) {
+         *error = err;
+         failed(self);
+      }
+   }
+
+   // A second write may see temporary permissions from the first. Only
+   // the first record for a page knows its original permissions.
+   #[cfg(all(x86_desktop, not(target_vendor = "apple")))]
+   fn remember(self, pending: &mut Vec<Self>) {
+      if !pending.iter().any(|saved| saved.page == self.page) {
+         pending.push(self);
+      }
+   }
+
+   /// Retry just the permission change, without rewriting the instruction.
+   ///
+   /// # Safety
+   /// The original mapping must still be live and require the same permissions.
+   pub unsafe fn retry(&self) -> Result<(), crate::Error> {
+      let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
+      self.apply()
+   }
+}
+
+/// Swaps each word while its page is writable. Report a failed restore
+/// separately, since returning an error would hide a successful swap.
 ///
 /// # Safety
-///
-/// Every slot is a pointer-aligned word on one of the pages in `restore`, and
-/// code that reads it accepts either value.
+/// The caller holds PROTECT. Every slot is an aligned word on one of the
+/// pages in `restore`, and code that reads it accepts either value.
 #[cfg(unix)]
 unsafe fn swap_protected(
    writes: &[(usize, usize)],
    page_size: usize,
    restore: &[(usize, c_int)],
+   mut failed: impl FnMut(PageProtection),
 ) -> Result<Vec<usize>, crate::Error> {
-   let protect = |page: usize, prot: c_int| {
-      // SAFETY: `page` is a mapped page the caller looked up.
-      if unsafe { libc::mprotect(page as *mut c_void, page_size, prot) } == 0 {
-         Ok(())
-      } else {
-         Err(crate::Error::Protect {
-            addr:   page,
-            source: std::io::Error::last_os_error(),
-         })
+   let protect = |page, prot| {
+      PageProtection {
+         page,
+         size: page_size,
+         prot,
       }
    };
-
-   let _serial = PROTECT
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
    for (done, &(page, prot)) in restore.iter().enumerate() {
-      if let Err(err) = protect(page, prot | libc::PROT_WRITE) {
+      if let Err(mut err) = protect(page, prot | libc::PROT_WRITE).apply() {
          for &(page, prot) in &restore[..done] {
-            let _ = protect(page, prot);
+            protect(page, prot).rollback(&mut err, &mut failed);
          }
          return Err(err);
       }
@@ -696,7 +846,10 @@ unsafe fn swap_protected(
       })
       .collect();
    for &(page, prot) in restore {
-      let _ = protect(page, prot);
+      let original = protect(page, prot);
+      if original.apply().is_err() {
+         failed(original);
+      }
    }
    Ok(previous)
 }
@@ -753,6 +906,7 @@ impl Image<'static> {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            guard_dispatch: None,
             pointer_width: size_of::<usize>(),
             function_starts: None,
             data_hits: DataHits::default(),
@@ -807,7 +961,7 @@ impl Image<'static> {
    }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(any(windows, all(unix, not(target_vendor = "apple"))))]
 /// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
 /// values the slots held. Read-only pages are made writable for the write and
 /// get their protection back afterwards.
@@ -817,6 +971,15 @@ impl Image<'static> {
 /// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
 /// either value.
 pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+   // SAFETY: forwarded from the caller.
+   unsafe { swap_tracking(writes, |_| {}) }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+unsafe fn swap_tracking(
+   writes: &[(usize, usize)],
+   failed: impl FnMut(PageProtection),
+) -> Result<Vec<usize>, crate::Error> {
    // SAFETY: sysconf has no preconditions.
    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
    let mut pages = writes
@@ -826,6 +989,7 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    pages.sort_unstable();
    pages.dedup();
 
+   let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
    let maps = std::fs::read_to_string("/proc/self/maps")
       .map_err(|source| crate::Error::Protect { addr: 0, source })?;
    let restore = pages
@@ -838,7 +1002,7 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
          }
       })?;
    // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
-   unsafe { swap_protected(writes, page_size, &restore) }
+   unsafe { swap_protected(writes, page_size, &restore, failed) }
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -867,6 +1031,9 @@ fn protection(maps: &str, addr: usize) -> Option<c_int> {
 pub(crate) mod win32 {
    use std::ffi::c_void;
 
+   pub const PAGE_READWRITE: u32 = 0x04;
+   #[cfg(x86_desktop)] pub const PAGE_EXECUTE_READ: u32 = 0x20;
+   #[cfg(x86_desktop)] pub const MEM_RELEASE: u32 = 0x8000;
    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
    pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
    pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -895,6 +1062,8 @@ pub(crate) mod win32 {
       pub fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
       pub fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32)
       -> *mut c_void;
+      #[cfg(x86_desktop)]
+      pub fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
       pub fn VirtualProtect(
          addr: *mut c_void,
          size: usize,
@@ -1033,7 +1202,7 @@ impl Image<'static> {
          });
       }
 
-      Some(Self {
+      let mut image = Self {
          path,
          format: Format::Pe,
          build_id: None,
@@ -1041,10 +1210,18 @@ impl Image<'static> {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata,
+         guard_dispatch: None,
          pointer_width,
          function_starts: None,
          data_hits: DataHits::default(),
-      })
+      };
+      // The load config is data directory 10 of a PE32+.
+      image.guard_dispatch = opt
+         .get(192..196)
+         .filter(|_| magic == 0x020B)
+         .and_then(|dir| usize::try_from(u32::from_le_bytes(dir.try_into().ok()?)).ok())
+         .and_then(|rva| image.load_config_dispatch(base + rva));
+      Some(image)
    }
 
    /// Writes each `(slot, value)` pair into this module's mapped memory and
@@ -1062,15 +1239,10 @@ impl Image<'static> {
 }
 
 #[cfg(windows)]
-/// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
-/// values the slots held. Read-only pages are made writable for the write and
-/// get their protection back afterwards.
-///
-/// # Safety
-///
-/// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
-/// either value.
-pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+unsafe fn swap_tracking(
+   writes: &[(usize, usize)],
+   mut failed: impl FnMut(PageProtection),
+) -> Result<Vec<usize>, crate::Error> {
    let mut info = win32::SystemInfo {
       arch_or_oem: 0,
       page_size:   4096,
@@ -1090,7 +1262,7 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    let _serial = PROTECT
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-   let mut restore = Vec::with_capacity(pages.len());
+   let mut restore = Vec::<PageProtection>::with_capacity(pages.len());
    for page in pages {
       let mut old = 0u32;
       // SAFETY: `page` is a mapped page in this process.
@@ -1103,19 +1275,20 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
          )
       } == 0
       {
-         for &(done, prot) in &restore {
-            let mut ignored = 0u32;
-            // SAFETY: restoring previously changed page protection.
-            unsafe {
-               win32::VirtualProtect(done as *mut c_void, page_size, prot, &raw mut ignored);
-            }
-         }
-         return Err(crate::Error::Protect {
+         let mut err = crate::Error::Protect {
             addr:   page,
             source: std::io::Error::last_os_error(),
-         });
+         };
+         for original in restore {
+            original.rollback(&mut err, &mut failed);
+         }
+         return Err(err);
       }
-      restore.push((page, old));
+      restore.push(PageProtection {
+         page,
+         size: page_size,
+         prot: old,
+      });
    }
 
    let previous = writes
@@ -1126,12 +1299,10 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
       })
       .collect();
 
-   // A page left writable after a failed restore stays that way: the swap
-   // has landed, and reporting an error would hide it from the caller.
-   for (page, prot) in restore {
-      let mut ignored = 0u32;
-      // SAFETY: restoring the page's original protection.
-      unsafe { win32::VirtualProtect(page as *mut c_void, page_size, prot, &raw mut ignored) };
+   for original in restore {
+      if original.apply().is_err() {
+         failed(original);
+      }
    }
    Ok(previous)
 }
@@ -1146,6 +1317,18 @@ impl Image<'static> {
    /// No thread runs or reads the bytes while they are written, which spans
    /// more than one atomic write when they cross a word boundary.
    pub unsafe fn write_code(&self, addr: usize, bytes: &[u8]) -> Result<(), crate::Error> {
+      let writes = self.code_words(addr, bytes)?;
+      // SAFETY: aligned words in this module, under the caller's guarantee.
+      unsafe { self.swap_words(&writes) }?;
+      // SAFETY: the range was just written and stays mapped.
+      #[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
+      unsafe {
+         flush_icache(addr, bytes.len());
+      }
+      Ok(())
+   }
+
+   fn code_words(&self, addr: usize, bytes: &[u8]) -> Result<Vec<(usize, usize)>, crate::Error> {
       const WORD: usize = size_of::<usize>();
       let span = addr..addr + bytes.len();
       let mut writes = Vec::new();
@@ -1161,14 +1344,25 @@ impl Image<'static> {
          }
          writes.push((word, usize::from_le_bytes(current)));
       }
-      // SAFETY: aligned words in this module, under the caller's guarantee.
-      unsafe { self.swap_words(&writes) }?;
-      // SAFETY: the range was just written and stays mapped.
-      #[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
-      unsafe {
-         flush_icache(addr, bytes.len());
-      }
-      Ok(())
+      Ok(writes)
+   }
+
+   /// Like `write_code` for a single byte. On success the byte has landed,
+   /// but a returned protection still needs to be restored.
+   ///
+   /// # Safety
+   /// As for [`Self::write_code`]. Keep the page live until any retry finishes.
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   pub unsafe fn write_code_byte(
+      &self,
+      addr: usize,
+      byte: u8,
+   ) -> Result<Option<PageProtection>, crate::Error> {
+      let writes = self.code_words(addr, &[byte])?;
+      let mut pending = None;
+      // SAFETY: one aligned word on one page in this image.
+      unsafe { swap_tracking(&writes, |page| pending = Some(page)) }?;
+      Ok(pending)
    }
 
    /// Refuses, since the call-site hook only rewrites x86 calls. The macOS
@@ -1210,6 +1404,30 @@ impl Image<'static> {
       site: usize,
       prefix: &[u8],
       detour: usize,
+   ) -> Result<usize, crate::Error> {
+      let mut pending = Vec::new();
+      // SAFETY: forwarded from the caller.
+      let result = unsafe { self.hook_call_tracked(site, prefix, detour, &mut pending) };
+      for page in pending {
+         // SAFETY: still in the caller's write scope.
+         let _ = unsafe { page.retry() };
+      }
+      result
+   }
+
+   /// Like [`Self::hook_call`], but record outstanding restores even on a
+   /// failed rollback. Reuse `pending` across writes to the same image.
+   /// A landed call always returns its original target for forwarding.
+   ///
+   /// # Safety
+   /// As for [`Self::hook_call`]. Keep the mapping live through all retries.
+   #[cfg(x86_desktop)]
+   pub unsafe fn hook_call_tracked(
+      &self,
+      site: usize,
+      prefix: &[u8],
+      detour: usize,
+      pending: &mut Vec<PageProtection>,
    ) -> Result<usize, crate::Error> {
       /// `call rel32`.
       const CALL: u8 = 0xE8;
@@ -1254,7 +1472,7 @@ impl Image<'static> {
          .filter_map(|k| low.checked_sub(k * STEP))
          .take_while(|&at| rel_to(at).is_some())
          .find_map(|at| {
-            let got = alloc_exec(at, code.len())?;
+            let got = alloc_code(at, code.len(), false)?;
             if rel_to(got).is_some() {
                return Some(got);
             }
@@ -1262,15 +1480,38 @@ impl Image<'static> {
             None
          })
          .ok_or_else(|| refuse("no memory within reach of the call"))?;
-      // SAFETY: `island` holds `code.len()` writable bytes.
-      unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
-      let rel = rel_to(island).ok_or_else(|| refuse("the island is out of reach"))?;
-      let mut patch = vec![CALL];
-      patch.extend(rel.to_le_bytes());
-      patch.resize(len, NOP);
-      // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(site, &patch) }?;
-      Ok(target)
+      let install = |pending: &mut Vec<PageProtection>| {
+         // SAFETY: the fresh island is writable and not yet reachable.
+         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
+         // Seal before publishing the call. No later writes use this mapping.
+         PageProtection {
+            page: island,
+            size: code.len(),
+            #[cfg(windows)]
+            prot: win32::PAGE_EXECUTE_READ,
+            #[cfg(unix)]
+            prot: libc::PROT_READ | libc::PROT_EXEC,
+         }
+         .apply()?;
+         let rel = rel_to(island).ok_or_else(|| refuse("the island is out of reach"))?;
+         let mut patch = vec![CALL];
+         patch.extend(rel.to_le_bytes());
+         patch.resize(len, NOP);
+         #[cfg(target_vendor = "apple")]
+         {
+            let _ = pending;
+            // SAFETY: forwarded from the caller. Mach-O uses its own writer.
+            unsafe { self.write_code(site, &patch) }?;
+         }
+         #[cfg(not(target_vendor = "apple"))]
+         {
+            let writes = self.code_words(site, &patch)?;
+            // SAFETY: aligned words in the call's image. Retry outside PROTECT.
+            unsafe { swap_tracking(&writes, |page| page.remember(pending)) }?;
+         }
+         Ok(target)
+      };
+      install(pending).inspect_err(|_| free_exec(island, code.len()))
    }
 }
 
@@ -1331,6 +1572,105 @@ impl Image<'static> {
       Ok(hook.original().addr().get())
    }
 
+   /// Points each `bl` in `calls` to the detour paired with it, and returns the
+   /// entry of the one function they call. Other callers still reach that
+   /// function: its entry is hooked, and a stub tells the calls apart by the
+   /// address they return to.
+   ///
+   /// # Safety
+   ///
+   /// Each detour has the function's exact ABI, return slot in `x8` included.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_calls(&self, calls: &[(usize, usize)]) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      // SAFETY: forwarded from the caller.
+      let hook = unsafe { self.attach_calls(calls) }?;
+      Ok(hook.original().addr().get())
+   }
+
+   /// [`Self::hook_calls`] for the one `bl` at `site` to a function returning
+   /// through `x8`: `detour` and the returned original take the return slot
+   /// first, as in [`Self::hook_sret_entry`].
+   ///
+   /// # Safety
+   ///
+   /// `detour` has the function's ABI with the return slot moved first.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_sret_call(&self, site: usize, detour: usize) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      let no_memory = || {
+         crate::Error::Attach {
+            backend: "call",
+            target:  site,
+            message: "no memory for the sret thunks".to_owned(),
+         }
+      };
+      let detour = sret_callee(detour).ok_or_else(no_memory)?;
+      // SAFETY: forwarded from the caller, `detour` moves `x8` first.
+      let hook = unsafe { self.attach_calls(&[(site, detour)]) }?;
+      if let Some(original) = sret_caller(hook.original().addr().get()) {
+         return Ok(original);
+      }
+      // SAFETY: the caller hooks before any thread reaches the call, so none is
+      // inside the detour or the trampoline yet.
+      unsafe { hook.detach() }?;
+      Err(no_memory())
+   }
+
+   /// # Safety
+   ///
+   /// As for [`Self::hook_calls`].
+   #[cfg(arm64_desktop)]
+   unsafe fn attach_calls(&self, calls: &[(usize, usize)]) -> Result<crate::Inline, crate::Error> {
+      use std::sync::atomic::AtomicPtr;
+
+      use crate::arm64::{
+         self,
+         Insn,
+      };
+
+      let refuse = |target: usize, message: &str| {
+         crate::Error::Attach {
+            backend: "call",
+            target,
+            message: message.to_owned(),
+         }
+      };
+      let callee = |site: usize| {
+         let word = self
+            .read(site, 4)
+            .filter(|_| self.is_code(site))
+            .and_then(|code| code.try_into().ok())
+            .ok_or(crate::Error::Unmapped { addr: site })?;
+         match arm64::decode(u32::from_le_bytes(word), site) {
+            Insn::Bl { target } => Ok(target),
+            _ => Err(refuse(site, "not a direct call")),
+         }
+      };
+      let &[(first, _), ref rest @ ..] = calls else {
+         return Err(refuse(0, "no calls to hook"));
+      };
+      let addr = callee(first)?;
+      for &(site, _) in rest {
+         if callee(site)? != addr {
+            return Err(refuse(site, "the calls reach different functions"));
+         }
+      }
+      let returns = calls
+         .iter()
+         .map(|&(site, detour)| (site + 4, detour))
+         .collect::<Vec<_>>();
+      let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
+      let stub = jit_copy(&arm64::call_stub(&returns, std::ptr::from_ref(slot).addr()))
+         .ok_or_else(|| refuse(addr, "no memory for the call stub"))?;
+      let (target, stub) = self.hook_targets(addr, stub)?;
+      // SAFETY: forwarded from the caller. The stub keeps the arguments, and
+      // sunhook fills `slot` before the jump to the stub is written.
+      unsafe { crate::Inline::attach_into(target, stub, slot) }
+   }
+
    /// Like [`Self::hook_entry`] for a function returning through `x8`:
    /// `detour` takes the return slot as its first argument, and so does the
    /// returned original. With `return_arg`, `detour` also gets the caller's
@@ -1347,6 +1687,36 @@ impl Image<'static> {
       detour: usize,
       return_arg: Option<u32>,
    ) -> Result<usize, crate::Error> {
+      // SAFETY: forwarded from the caller.
+      unsafe { self.hook_through(addr, &crate::arm64::sret_callee(detour, return_arg)) }
+   }
+
+   /// [`Self::hook_sret_entry`] for a function that takes all eight argument
+   /// registers, which reach `detour` after the slot with `x7` on the stack,
+   /// as [`crate::arm64::sret_callee_full`] passes them.
+   ///
+   /// # Safety
+   ///
+   /// As for [`Self::hook_sret_entry`].
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_sret_entry_full(
+      &self,
+      addr: usize,
+      detour: usize,
+   ) -> Result<usize, crate::Error> {
+      // SAFETY: forwarded from the caller.
+      unsafe { self.hook_through(addr, &crate::arm64::sret_callee_full(detour)) }
+   }
+
+   /// Hooks `addr` with the sret callee thunk `entry` and returns its
+   /// original behind an sret caller thunk.
+   ///
+   /// # Safety
+   ///
+   /// `entry` hands `addr`'s calls to a detour with its ABI, slot first, and
+   /// `addr` starts a function.
+   #[cfg(arm64_desktop)]
+   unsafe fn hook_through(&self, addr: usize, entry: &[u8]) -> Result<usize, crate::Error> {
       use crate::Hook as _;
 
       let no_memory = || {
@@ -1356,8 +1726,7 @@ impl Image<'static> {
             message: "no memory for the sret thunks".to_owned(),
          }
       };
-      let entry =
-         jit_copy(&crate::arm64::sret_callee(detour, return_arg)).ok_or_else(no_memory)?;
+      let entry = jit_copy(entry).ok_or_else(no_memory)?;
       let (target, entry) = self.hook_targets(addr, entry)?;
       // SAFETY: forwarded from the caller, `entry` moves `x8` first.
       let hook = unsafe { crate::Inline::attach(target, entry) }?;
@@ -1770,6 +2139,18 @@ impl Image<'_> {
       usize::try_from(u64::from_le_bytes(word)).ok()
    }
 
+   /// `GuardCFDispatchFunctionPointer` of the PE64 load config at `config`,
+   /// when its size reaches that field.
+   #[must_use]
+   pub fn load_config_dispatch(&self, config: usize) -> Option<usize> {
+      const DISPATCH: usize = 0x78;
+      let size = usize::try_from(self.read_u32(config)?).ok()?;
+      if size < DISPATCH + 8 {
+         return None;
+      }
+      self.read_usize(config + DISPATCH).filter(|&slot| slot != 0)
+   }
+
    #[must_use]
    pub fn read_u32(&self, addr: usize) -> Option<u32> {
       Some(u32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
@@ -1789,7 +2170,7 @@ impl Image<'_> {
    pub fn functions(&self) -> Vec<(usize, usize)> {
       let mut found = Vec::new();
       let starts: Vec<usize> = if let Some(starts) = &self.function_starts {
-         starts.starts(self).to_vec()
+         starts.all(self).collect()
       } else if let Some(pdata) = self.pdata {
          found.extend((0..pdata.count()).filter_map(|index| pdata.bounds(self, index)));
          found.sort_unstable();
@@ -1846,13 +2227,24 @@ impl Image<'_> {
 
    /// Whether an unwind table starts a function at `addr`. Linkers often put
    /// `.rodata` in the executable segment, so [`Image::is_code`] alone accepts
-   /// pointers to strings. Images without a search table fall back to it.
+   /// pointers to strings. Images without a search table fall back to it, and
+   /// so does code inside an `.eh_frame_hdr` table's span that no FDE covers:
+   /// Android builds since 359206 keep FDEs only for the C++ that unwinds.
    #[must_use]
    pub fn is_function(&self, addr: usize) -> bool {
       if self.function_starts.is_some() {
          return self.function_containing(addr) == Some(addr);
       }
       if self.arm_exidx.is_none() && self.eh_frame_hdr.is_none() && self.pdata.is_none() {
+         return self.is_code(addr);
+      }
+      if self.arm_exidx.is_none()
+         && self.pdata.is_none()
+         && self.function_bounds(addr).is_none()
+         && self
+            .eh_frame_span()
+            .is_some_and(|span| span.contains(&addr))
+      {
          return self.is_code(addr);
       }
       // Thumb code pointers carry bit 0, and `.ARM.exidx` holds the even start.
@@ -1871,11 +2263,7 @@ impl Image<'_> {
    #[must_use]
    pub fn function_containing(&self, addr: usize) -> Option<usize> {
       if let Some(starts) = &self.function_starts {
-         let starts = starts.starts(self);
-         let index = starts
-            .partition_point(|&start| start <= addr)
-            .checked_sub(1)?;
-         return Some(starts[index]);
+         return starts.around(self, addr).map(|(start, _)| start);
       }
 
       if let Some(pdata) = self.pdata {
@@ -1902,20 +2290,15 @@ impl Image<'_> {
    pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
       if let Some(starts) = &self.function_starts {
          // Each function ends where the next starts, or with its section.
-         let starts = starts.starts(self);
-         let index = starts
-            .partition_point(|&start| start <= addr)
-            .checked_sub(1)?;
+         let (start, next) = starts.around(self, addr)?;
          let section = self
             .segments
             .iter()
-            .find(|segment| segment.executable && segment.contains(starts[index]))?;
-         let end = starts
-            .get(index + 1)
-            .copied()
+            .find(|segment| segment.executable && segment.contains(start))?;
+         let end = next
             .unwrap_or(usize::MAX)
             .min(section.addr + section.bytes.len());
-         return (addr < end).then_some((starts[index], end));
+         return (addr < end).then_some((start, end));
       }
       if let Some(pdata) = self.pdata {
          return pdata.containing(self, addr);
@@ -1923,6 +2306,14 @@ impl Image<'_> {
       let (start, fde) = self.eh_frame_entry(addr)?;
       let end = start.checked_add(self.fde_range(fde, start)?)?;
       (addr < end).then_some((start, end))
+   }
+
+   /// From the first function `.eh_frame_hdr` lists to the end of the last.
+   fn eh_frame_span(&self) -> Option<std::ops::Range<usize>> {
+      let hdr = self.eh_frame_hdr?;
+      let (start, fde) = self.eh_frame_entry(usize::MAX)?;
+      let first = i32::from_ne_bytes(self.read(hdr + 12, 4)?.try_into().ok()?);
+      Some(hdr.checked_add_signed(first as isize)?..start.checked_add(self.fde_range(fde, start)?)?)
    }
 
    /// `(start, fde)` of the last `.eh_frame_hdr` search table entry at or below
@@ -2140,6 +2531,30 @@ fn last_at_or_below(
 mod tests {
    use super::*;
 
+   #[cfg(all(x86_desktop, not(target_vendor = "apple")))]
+   #[test]
+   fn repeated_failures_keep_the_first_permissions_for_each_page() {
+      let mut pending = Vec::new();
+      for (page, prot) in [(4096, 1), (8192, 2), (4096, 3)] {
+         PageProtection { page, size: 4096, prot }.remember(&mut pending);
+      }
+      assert_eq!(pending.len(), 2);
+      assert_eq!(pending[0].prot, 1);
+      assert_eq!(pending[1].prot, 2);
+   }
+
+   #[cfg(all(x86_desktop, not(target_vendor = "apple")))]
+   #[test]
+   fn failed_rollback_keeps_the_page_for_recovery() {
+      // Invalid on both platforms without touching any mapped page.
+      let mut pending = Vec::new();
+      let mut error = crate::Error::Unmapped { addr: 0 };
+      PageProtection { page: 1, size: 0, prot: 0 }
+         .rollback(&mut error, &mut |page| page.remember(&mut pending));
+      assert!(matches!(error, crate::Error::Protect { addr: 1, .. }));
+      assert_eq!(pending.len(), 1);
+   }
+
    // `mov w0, #1; ret` on a 16 KB page of its own, since the page loses
    // execute while it is written and must not hold the writer.
    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
@@ -2204,6 +2619,7 @@ mod tests {
             eh_frame_hdr:    None,
             arm_exidx:       None,
             pdata:           None,
+            guard_dispatch:  None,
             pointer_width:   8,
             function_starts: None,
             data_hits:       DataHits::default(),
@@ -2245,6 +2661,7 @@ mod tests {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata: None,
+         guard_dispatch: None,
          pointer_width: 8,
          function_starts: None,
          data_hits: DataHits::default(),
@@ -2290,12 +2707,78 @@ mod tests {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            guard_dispatch: None,
             pointer_width: 8,
             function_starts: None,
             data_hits: DataHits::default(),
          };
          assert_eq!(image.find_bytes(b"anchor"), [0x1002, 0x2002]);
          assert_eq!(image.find_data(b"anchor"), expected);
+      }
+   }
+
+   #[test]
+   fn function_starts_lookups_match_the_decoded_list() {
+      const TEXT: usize = 0x1_0000;
+      const DATA: usize = 0x80_0000;
+      // Deltas of one, two and three ULEB128 bytes, several strides long.
+      let mut state = 0x9E37_79B9_u32;
+      let mut starts = Vec::new();
+      let mut deltas = Vec::new();
+      let mut at = TEXT;
+      for _ in 0..FunctionStarts::STRIDE * 5 + 7 {
+         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+         let mut delta = 4 + (state >> 8) as usize % [100, 10_000, 40_000][state as usize % 3];
+         at += delta;
+         starts.push(at);
+         while delta >= 0x80 {
+            deltas.push(delta.to_le_bytes()[0] | 0x80);
+            delta >>= 7;
+         }
+         deltas.push(delta.to_le_bytes()[0]);
+      }
+      let len = deltas.len();
+      deltas.extend([0; 5]);
+      let end = at + 64;
+      let image = Image {
+         path:            String::new(),
+         format:          Format::MachO,
+         build_id:        None,
+         segments:        vec![
+            Segment {
+               addr:       TEXT,
+               bytes:      Cow::Owned(vec![0; end - TEXT]),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       DATA,
+               bytes:      Cow::Owned(deltas),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         guard_dispatch:  None,
+         pointer_width:   8,
+         function_starts: Some(FunctionStarts::new(DATA, len + 5, TEXT)),
+         data_hits:       DataHits::default(),
+      };
+      let bounds = image.functions();
+      assert_eq!(bounds.len(), starts.len());
+      assert_eq!(image.function_containing(starts[0] - 1), None);
+      assert_eq!(image.function_bounds(end), None);
+      for (index, &start) in starts.iter().enumerate() {
+         let next = starts.get(index + 1).copied().unwrap_or(end);
+         assert_eq!(bounds[index], (start, next));
+         for addr in [start, start + 1, next - 1] {
+            assert_eq!(image.function_containing(addr), Some(start));
+            assert_eq!(image.function_bounds(addr), Some((start, next)));
+         }
+         assert!(image.is_function(start));
+         assert!(!image.is_function(start + 1));
       }
    }
 
@@ -2331,6 +2814,7 @@ mod tests {
          eh_frame_hdr:    Some(0x1000),
          arm_exidx:       None,
          pdata:           None,
+         guard_dispatch:  None,
          pointer_width:   8,
          function_starts: None,
          data_hits:       DataHits::default(),
@@ -2383,6 +2867,60 @@ mod sret_thunk_tests {
       // SAFETY: the thunk takes `Native`'s shape and hands it to `x86_style`.
       let entered = unsafe { std::mem::transmute::<usize, Native>(entry) };
       assert_eq!(entered(1, 2, 3, 4, 5), Big([5, 4, 3, 2, 1, 7]));
+   }
+
+   type X86Full =
+      unsafe extern "C" fn(*mut Big, u64, u64, u64, u64, u64, u64, u64, u64) -> *mut Big;
+   type NativeFull = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> Big;
+
+   const extern "C" fn native_full(
+      one: u64,
+      two: u64,
+      three: u64,
+      four: u64,
+      five: u64,
+      six: u64,
+      seven: u64,
+      eight: u64,
+   ) -> Big {
+      Big([one, two, three, four, five + six + seven, eight])
+   }
+
+   const unsafe extern "C" fn x86_full(
+      out: *mut Big,
+      one: u64,
+      two: u64,
+      three: u64,
+      four: u64,
+      five: u64,
+      six: u64,
+      seven: u64,
+      eight: u64,
+   ) -> *mut Big {
+      // SAFETY: the callee thunk passes the caller's return slot.
+      unsafe { out.write(Big([eight, seven, six, five, four + three + two, one])) };
+      out
+   }
+
+   #[test]
+   fn full_thunks_carry_the_eighth_argument() {
+      let caller = super::sret_caller(native_full as *const () as usize).expect("jit");
+      // SAFETY: the thunk has `X86Full`'s shape and calls `native_full`.
+      let call = unsafe { std::mem::transmute::<usize, X86Full>(caller) };
+      let mut out = Big([0; 6]);
+      // SAFETY: `out` is a valid return slot.
+      let back = unsafe { call(&raw mut out, 1, 2, 3, 4, 5, 6, 7, 8) };
+      assert_eq!(back, &raw mut out);
+      assert_eq!(out, Big([1, 2, 3, 4, 18, 8]));
+
+      let entry = super::jit_copy(&crate::arm64::sret_callee_full(
+         x86_full as *const () as usize,
+      ))
+      .expect("jit");
+      // SAFETY: the thunk takes `NativeFull`'s shape and hands it to
+      // `x86_full`.
+      let entered = unsafe { std::mem::transmute::<usize, NativeFull>(entry) };
+      assert_eq!(entered(1, 2, 3, 4, 5, 6, 7, 8), Big([8, 7, 6, 5, 9, 1]));
    }
 
    #[test]

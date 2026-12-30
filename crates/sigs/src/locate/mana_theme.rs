@@ -30,6 +30,8 @@ use crate::{
       Value,
       flow::{
          Val,
+         follow,
+         imm_of,
          walk,
       },
    },
@@ -71,38 +73,97 @@ pub struct ManaTheme {
    /// Post-`set_global` sync helper (`fn(&mut gpui::App)`) that rebuilds
    /// Discord's GPUI component `Theme` global from the installed `ManaTheme`.
    pub sync_theme:    usize,
+   /// `fn(index: usize, theme: ManaTheme, cx: &mut App)`, storing a window's
+   /// own theme in that pool. Discord's theme setters call it instead of
+   /// `set_global` while the window drawing has a slot, which on Windows the
+   /// main window has from its first frame.
+   pub pool_set:      Option<usize>,
    /// `core::ptr::drop_in_place::<ManaTheme>` from the `dyn Any` vtable.
    pub drop_in_place: usize,
    /// `size_of::<ManaTheme>()` read from the `dyn Any` vtable.
    pub size:          usize,
    /// `SemanticColors::get_mut(&mut self, name: &str) -> Option<&mut u32>`.
    pub get_mut:       usize,
-   /// `size_of::<SemanticColors>()` decoded from `get_mut`'s max token offset.
+   /// `size_of::<SemanticColors>()`, a multiple of 4 that need not be of 8,
+   /// decoded from the whole-table copies in `get_mut`'s callers.
    pub colors_size:   usize,
    /// Field and `Arc` payload offsets decoded from `drop_in_place` and `eq`.
    pub layout:        ManaThemeLayout,
+   /// Where a Nitro gradient keeps its colors, or `None` where they don't
+   /// decode, which leaves Sunbird's surfaces untinted.
+   pub gradient:      Option<GradientLayout>,
+}
+
+/// The `GradientTheme` inside `ManaTheme`, which Discord paints over its
+/// surfaces without changing `SemanticColors`. Offsets after `at` are from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GradientLayout {
+   /// Byte offset of the `GradientTheme` inside `ManaTheme`.
+   pub at:       usize,
+   /// The `[(0xRRGGBBAA, position 0..=100); capacity]` stops.
+   pub stops:    usize,
+   pub capacity: usize,
+   /// The `u8` count of stops in use.
+   pub count:    usize,
+   /// The `f32` CSS angle in degrees.
+   pub angle:    usize,
+   /// The `f32` a preset scales its surfaces' opacity by, `1.0` for a custom
+   /// gradient.
+   pub strength: usize,
+   /// The `bool` set for a custom gradient, whose `u8` mix follows it.
+   pub custom:   usize,
+   /// The `u8` share of the gradient a custom one asks for, `0..=100`.
+   pub mix:      usize,
 }
 
 /// Locates `ManaTheme` global hooks, `SemanticColors::get_mut`, and the
 /// `ManaTheme` / `SemanticColors` layout.
 pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
-   let global = locate_global(ix)?;
+   let globals = locate_global(ix);
+   let starts = globals.iter().map(|func| func.start).collect::<Vec<_>>();
+   if let [global] = globals[..] {
+      return from_global(ix, global, &starts);
+   }
+   // Some builds also inline the panic into functions that read the global
+   // without going through `App::global`.
+   let found = globals
+      .iter()
+      .filter_map(|&global| from_global(ix, global, &starts).ok())
+      .collect::<Vec<_>>();
+   match <[ManaTheme; 1]>::try_from(found) {
+      Ok([theme]) => Ok(theme),
+      Err(found) => {
+         Err(format!(
+            "App::global::<ManaTheme> matched {} times, {} decode",
+            globals.len(),
+            found.len()
+         ))
+      },
+   }
+}
+
+/// `readers` are every function loading the type name, `global` among them.
+fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<ManaTheme> {
    let type_ids = candidate_type_ids(ix, global);
    if type_ids.is_empty() {
       return Err(format!("ManaTheme TypeId not found in {global:?}"));
    }
    let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
-   let sync_theme = locate_sync_theme(ix, set_global)?;
-   let sync_pool = locate_sync_pool(ix, set_global, sync_theme, global.start)?;
+   let sync_theme = locate_sync_theme(ix, set_global, readers)?;
+   let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
    let get_mut = locate_get_mut(ix)?;
    let colors_size = decode_colors_size(ix, get_mut)?;
    let (theme_ref, colors_ref, pre_filter) = decode_drop_layout(ix, drop_in_place, size)?;
-   let (base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none) =
+   let ((base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none), eqs) =
       decode_eq_layout(ix, global, size)?;
+   let pool_set = locate_pool_set(ix, set_global, sync_pool, &eqs).ok();
+   let gradient = gradient_at(ix, sync_pool, gradient_tag, gradient_none)
+      .and_then(|at| gradient_fields(ix, at, size));
    Ok(ManaTheme {
       set_global,
       sync_pool,
       sync_theme,
+      pool_set,
       drop_in_place,
       size,
       get_mut,
@@ -117,12 +178,235 @@ pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
          gradient_tag,
          gradient_none,
       },
+      gradient,
    })
 }
 
-/// The unique function that loads the exact `"mana_gpui::theme::ManaTheme"`
-/// string address (used in `App::global`'s missing-global panic message).
-fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// Where the gradient starts in `ManaTheme`: `sync_pool`, or a function it
+/// calls, tests the gradient's tag against `none` and then takes the gradient's
+/// address or copies it, so the lowest field it reads below the tag before the
+/// branch after the test's own is the gradient's first.
+fn gradient_at(ix: &Index<'_>, sync_pool: usize, tag: usize, none: u8) -> Option<usize> {
+   const AFTER: usize = 32;
+
+   let tag = isize::try_from(tag).ok()?;
+   let none = u64::from(none);
+   // The theme's register and the index of the step that compares the tag.
+   let tested = |steps: &[Step], index: usize| -> Option<(Reg, usize)> {
+      match steps[index].op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            value,
+         } if offset == tag && value == none => Some((base, index)),
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 1,
+         } if offset == tag => {
+            let compared = (index + 1..steps.len().min(index + 4)).find(|&at| {
+               matches!(steps[at].op, Op::Cmp { reg: tested, value } if tested == reg && value == none)
+            })?;
+            Some((base, compared))
+         },
+         _ => None,
+      }
+   };
+   let pool = ix.func(sync_pool).ok()?;
+   let mut found = std::iter::once(sync_pool)
+      .chain(pool.calls())
+      .filter_map(|func| ix.func(func).ok())
+      .flat_map(|func| {
+         let steps = func.steps();
+         (0..steps.len())
+            .filter_map(|index| {
+               let (theme, compared) = tested(&steps, index)?;
+               let mut branched = false;
+               steps
+                  .get(compared + 1..)?
+                  .iter()
+                  .take(AFTER)
+                  .take_while(|step| {
+                     match step.op {
+                        Op::Branch(_) if !branched => {
+                           branched = true;
+                           true
+                        },
+                        Op::Branch(_) | Op::Jump(_) | Op::Call(_) | Op::Ret => false,
+                        _ => true,
+                     }
+                  })
+                  .filter_map(|step| {
+                     match step.op {
+                        Op::Offset { base, offset, .. }
+                        | Op::Load { base, offset, .. }
+                        | Op::LoadPair { base, offset, .. }
+                        | Op::VecLoad { base, offset, .. }
+                        | Op::VecLoadPair { base, offset, .. }
+                           if base == theme && (1..tag).contains(&offset) =>
+                        {
+                           Some(offset)
+                        },
+                        _ => None,
+                     }
+                  })
+                  .min()
+            })
+            .collect::<Vec<_>>()
+      });
+   let at = found.next()?;
+   found
+      .all(|other| other == at)
+      .then(|| usize::try_from(at).ok())?
+}
+
+/// One store into the gradient `gradient_fields` reads.
+#[derive(Clone, Copy)]
+struct Stored {
+   base:   Reg,
+   offset: isize,
+   size:   u8,
+   imm:    Option<u64>,
+   /// The `n` of a `min(len, n)` the stored register holds.
+   clamp:  Option<u64>,
+}
+
+/// The stores `func` makes, with what [`walk`] tells of their values.
+fn stores_of(isa: Isa, func: &Func<'_>) -> Vec<Stored> {
+   let code = func.steps();
+   let mut stores = Vec::new();
+   let mut clamps = [None::<u64>; 32];
+   walk(isa, &code, |_, step, regs| {
+      let clamp = |reg: Reg| clamps[usize::from(reg)];
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size,
+         } => {
+            stores.push(Stored {
+               base,
+               offset,
+               size,
+               imm: imm_of(value, regs),
+               clamp: match value {
+                  Value::Reg(reg) => clamp(reg),
+                  Value::Imm(_) => None,
+               },
+            });
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size,
+         } => {
+            for (at, reg) in values.into_iter().enumerate() {
+               stores.push(Stored {
+                  base,
+                  offset: offset + isize::from(size) * at.cast_signed(),
+                  size,
+                  imm: imm_of(Value::Reg(reg), regs),
+                  clamp: clamp(reg),
+               });
+            }
+         },
+         _ => {},
+      }
+      for (reg, slot) in clamps.iter_mut().enumerate() {
+         // 2.0.101652 zeroes the count on its own branch when there are no
+         // stops, and zero is within any cap.
+         let zeroed = matches!(step.op, Op::Imm { reg: set, value: 0 } if usize::from(set) == reg);
+         if step.writes & 1 << reg != 0 && !zeroed {
+            *slot = None;
+         }
+      }
+      if let Op::Select {
+         dst,
+         if_true,
+         if_false,
+         ..
+      } = step.op
+      {
+         clamps[usize::from(dst)] = [if_false, if_true].into_iter().find_map(|reg| {
+            match regs[usize::from(reg)] {
+               Val::Imm(cap) if (1..=16).contains(&cap) => Some(cap),
+               _ => None,
+            }
+         });
+      }
+   });
+   stores
+}
+
+/// The gradient's fields, from the function that builds a custom one. It
+/// names it `"Custom Theme"` (a pointer then the length 12), clamps the stops
+/// it copies to `capacity` with a `cmov` or `csel` and stores that count as a
+/// byte right after them, stores the angle, then the preset midpoint `50.0`
+/// and strength `1.0` as one 8-byte immediate, then `true` for custom and the
+/// mix as two bytes.
+fn gradient_fields(ix: &Index<'_>, at: usize, size: usize) -> Option<GradientLayout> {
+   let mut found = ix.literal(b"Custom Theme").into_iter().filter_map(|func| {
+      let stores = stores_of(ix.isa, &func);
+      let named = *stores
+         .iter()
+         .find(|stored| stored.size == 8 && stored.imm == Some(12))?;
+      let base = named.base;
+      let stores = stores
+         .into_iter()
+         .filter(|stored| stored.base == base)
+         .collect::<Vec<_>>();
+      let midpoint = stores.iter().find_map(|stored| {
+         let imm = stored
+            .imm
+            .filter(|_| stored.size == 8 && stored.offset > named.offset)?;
+         let [low, high] = [imm & u64::from(u32::MAX), imm >> 32]
+            .map(|half| f32::from_bits(u32::try_from(half).unwrap_or_default()));
+         (high.to_bits() == 1.0f32.to_bits() && (0.0..=100.0).contains(&low))
+            .then_some(stored.offset)
+      })?;
+      let (count, capacity) = stores
+         .iter()
+         .filter(|stored| stored.size == 1 && stored.offset < midpoint)
+         .max_by_key(|stored| stored.offset)
+         .and_then(|stored| Some((stored.offset, stored.clamp?)))?;
+      let first = count.checked_sub(8 * isize::try_from(capacity).ok()?)?;
+      let custom = stores
+         .iter()
+         .filter(|stored| stored.size == 1 && stored.imm == Some(1) && stored.offset > midpoint + 4)
+         .map(|stored| stored.offset)
+         .min()?;
+      let mix = custom + 1;
+      if first < named.offset + 8
+         || count >= midpoint - 4
+         || !stores
+            .iter()
+            .any(|stored| stored.size == 1 && stored.offset == mix)
+      {
+         return None;
+      }
+      let field = |offset: isize| usize::try_from(offset).ok();
+      Some(GradientLayout {
+         at,
+         stops: field(first)?,
+         capacity: usize::try_from(capacity).ok()?,
+         count: field(count)?,
+         angle: field(midpoint - 4)?,
+         strength: field(midpoint + 4)?,
+         custom: field(custom)?,
+         mix: field(mix)?,
+      })
+   });
+   let layout = found.next()?;
+   (found.all(|other| other == layout) && at + layout.mix < size).then_some(layout)
+}
+
+/// The functions that load the exact `"mana_gpui::theme::ManaTheme"` string
+/// address (used in `App::global`'s missing-global panic message).
+fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
    const TYPE_NAME: &[u8] = b"mana_gpui::theme::ManaTheme";
 
    let mut candidates = Vec::new();
@@ -131,7 +415,7 @@ fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    }
    candidates.sort_unstable_by_key(|func| func.start);
    candidates.dedup_by_key(|func| func.start);
-   one("App::global::<ManaTheme>", &candidates)
+   candidates
 }
 
 /// Where `App::global::<ManaTheme>` reads `TypeId::of::<ManaTheme>()` from.
@@ -344,9 +628,9 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
    // Three non-prefix canonical Mana tokens so substring hits cannot alias
    // another token literal in Rust's non-NUL-terminated rodata pool.
    const TOKENS: [&[u8]; 3] = [
-      b"background-base-lowest",
-      b"background-brand",
-      b"text-default",
+      b"background-mod-muted",
+      b"badge-premium-background-gradient-start",
+      b"control-critical-primary-text-default",
    ];
 
    let exact_loaders = |needle: &[u8]| -> Vec<usize> {
@@ -359,28 +643,57 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
       starts
    };
 
-   let mut common = exact_loaders(TOKENS[0]);
-   for token in &TOKENS[1..] {
-      let next = exact_loaders(token);
-      common.retain(|start| next.binary_search(start).is_ok());
+   // Builds that compare a longer run of the token pool at once load the
+   // literal holding each token.
+   let literal_loaders = |needle: &[u8]| -> Vec<usize> {
+      let mut starts = ix.literal(needle).iter().map(|func| func.start).collect::<Vec<_>>();
+      starts.sort_unstable();
+      starts.dedup();
+      starts
+   };
+   let common_to = |loaders: &dyn Fn(&[u8]) -> Vec<usize>| {
+      let mut common = loaders(TOKENS[0]);
+      for token in &TOKENS[1..] {
+         let next = loaders(token);
+         common.retain(|start| next.binary_search(start).is_ok());
+      }
+      common
+   };
+   let mut common = common_to(&exact_loaders);
+   if common.is_empty() {
+      common = common_to(&literal_loaders);
    }
 
-   // Count 4-byte `u32` loads across the full function (excluding string
-   // comparison / length checks in the prefix is unnecessary because `get` and
-   // `get_mut` share the exact same match tree, so `get` has strictly more
-   // 4-byte color loads than `get_mut`, or `get_mut` has zero).
-   let mut scored: Vec<(usize, usize)> = common
-      .into_iter()
-      .filter_map(|start| {
-         let func = ix.func(start).ok()?;
+   let arg0 = ix
+      .isa
+      .arg(0)
+      .ok_or_else(|| "ISA has no arg0 register".to_owned())?;
+   let funcs = common.iter().filter_map(|&start| ix.func(start).ok()).collect::<Vec<_>>();
+   // `get` reads the colour it finds, `get_mut` only returns its address.
+   // 2.0.101557 on x86-64 funnels every arm of both into one shared tail, so
+   // their load counts tie.
+   let pointer_only = funcs
+      .iter()
+      .filter(|func| !reads_color(&func.flat_steps(), arg0))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   if let ([start], [_, _]) = (&pointer_only[..], &funcs[..]) {
+      return Ok(*start);
+   }
+
+   // `get` and `get_mut` share the exact same match tree, so `get` has
+   // strictly more 4-byte color loads than `get_mut`, or `get_mut` has zero.
+   let mut scored = funcs
+      .iter()
+      .map(|func| {
          let u32_loads = func
             .steps()
             .iter()
             .filter(|step| matches!(step.op, Op::Load { size: 4, .. }))
             .count();
-         Some((u32_loads, start))
+         (u32_loads, func.start)
       })
-      .collect();
+      .collect::<Vec<_>>();
    scored.sort_unstable();
 
    match scored.as_slice() {
@@ -395,8 +708,42 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
    }
 }
 
-/// Decodes `size_of::<SemanticColors>()` from the largest 4-byte-aligned field
-/// offset added to `self` inside `SemanticColors::get_mut`.
+/// Whether a 4-byte load reads a token's colour at `self + offset`, either
+/// directly or through a register holding that address in the same straight
+/// run, since another arm may reuse the register.
+fn reads_color(steps: &[crate::index::Step], arg0: u8) -> bool {
+   let (self_regs, _) = collect_self_regs(steps, arg0);
+   let mut fields = Vec::<u8>::new();
+   steps.iter().any(|step| {
+      let base_field = match step.op {
+         Op::Load { base, .. } => fields.contains(&base),
+         _ => false,
+      };
+      fields.retain(|&reg| step.writes & 1 << reg == 0);
+      if matches!(step.op, Op::Jump(_) | Op::Branch(_) | Op::Call(_)) {
+         fields.clear();
+      }
+      match step.op {
+         Op::Offset { reg, base, offset }
+            if self_regs.contains(&base) && (0x400..0x10_000).contains(&offset) =>
+         {
+            fields.push(reg);
+            false
+         },
+         Op::Load {
+            base,
+            offset,
+            size: 4,
+            ..
+         } => base_field || (self_regs.contains(&base) && (0x400..0x10_000).contains(&offset)),
+         _ => false,
+      }
+   })
+}
+
+/// Decodes `size_of::<SemanticColors>()` from the copies of a whole table in
+/// `SemanticColors::get_mut`'s callers, past the largest 4-byte-aligned field
+/// offset it adds to `self`.
 fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
    let arg0 = ix
       .isa
@@ -406,15 +753,8 @@ fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
    // Flattened, since arm64 ELF builds move `self` aside in an outlined stub.
    let steps = func.flat_steps();
 
-   let mut self_regs = vec![arg0];
-   for step in steps.iter().take(20) {
-      if let Op::Move { dst, src } = step.op
-         && src == arg0
-         && !self_regs.contains(&dst)
-      {
-         self_regs.push(dst);
-      }
-   }
+   // x86-64 spills `self` and reloads it into another register.
+   let (self_regs, _) = collect_self_regs(&steps, arg0);
 
    let max_off = steps
       .iter()
@@ -429,8 +769,32 @@ fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
       .max()
       .filter(|&off| off >= 0x400)
       .ok_or_else(|| format!("SemanticColors max token offset not found in {get_mut:#x}"))?;
+   let named_end = max_off + 4;
 
-   Ok((max_off + 4).next_multiple_of(8))
+   // The struct ends in an `f32` no token names: the saturation (1.0 unless
+   // the user lowers it) Discord draws status and other custom colors at,
+   // `+0xbb4` on 2.0.100825 and `+0xbc0` on 2.0.101321. Cut off, Discord reads
+   // it past an installed table and draws those colors grey, so the size is
+   // the length `get_mut`'s callers copy a whole table by, not the named end.
+   // A stray bound at the named end shows up beside it, once.
+   let mut sizes = func
+      .flat_callers()
+      .iter()
+      .flat_map(Func::flat_steps)
+      .filter_map(|step| {
+         let Op::Imm { value, .. } = step.op else {
+            return None;
+         };
+         usize::try_from(value).ok()
+      })
+      .filter(|size| (named_end..=named_end + 0x40).contains(size) && size.is_multiple_of(4))
+      .collect::<Vec<_>>();
+   sizes.sort_unstable();
+   sizes
+      .chunk_by(|a, b| a == b)
+      .max_by_key(|copies| (copies.len(), copies[0]))
+      .map(|copies| copies[0])
+      .ok_or_else(|| format!("no caller of {get_mut:#x} copies a whole SemanticColors"))
 }
 
 /// Tracks registers and stack spill slots holding `arg0` through a small
@@ -570,7 +934,7 @@ fn decode_drop_layout(
 /// `App::set_global::<ManaTheme>` invokes immediately afterwards to rebuild
 /// Discord's GPUI component `Theme` global (colors, fonts, shadows) from the
 /// newly installed `ManaTheme`.
-fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
+fn locate_sync_theme(ix: &Index<'_>, set_global: usize, readers: &[usize]) -> Found<usize> {
    let func = ix.func(set_global)?;
    let shadow_loaders: Vec<usize> = ix
       .literal(b"shadow-low")
@@ -581,14 +945,33 @@ fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
    for caller in func.callers() {
       let calls = caller.calls();
       for pair in calls.windows(2) {
-         if pair[0] == set_global && shadow_loaders.binary_search(&pair[1]).is_ok() {
+         if pair[0] == set_global {
             next_callees.push(pair[1]);
          }
       }
    }
    next_callees.sort_unstable();
    next_callees.dedup();
-   one("ManaTheme sync_theme", &next_callees)
+   let mut found: Vec<usize> = next_callees
+      .iter()
+      .copied()
+      .filter(|callee| shadow_loaders.binary_search(callee).is_ok())
+      .collect();
+   if found.is_empty() {
+      // On 2.0.101989 the helper no longer loads the shadow names. It still
+      // opens by fetching the theme through a getter that falls back to
+      // `App::global`.
+      let first_call = |at: usize| ix.func(at).ok()?.calls().first().copied();
+      let reads_global = |at: usize| {
+         ix.func(at)
+            .is_ok_and(|f| f.calls().iter().any(|c| readers.contains(c)))
+      };
+      found = next_callees
+         .into_iter()
+         .filter(|&callee| first_call(callee).is_some_and(reads_global))
+         .collect();
+   }
+   one("ManaTheme sync_theme", &found)
 }
 
 /// Locates the `fn(*const c_void, *mut c_void) -> bool` pool sync helper
@@ -598,7 +981,7 @@ fn locate_sync_pool(
    ix: &Index<'_>,
    set_global: usize,
    sync_theme: usize,
-   global: usize,
+   readers: &[usize],
 ) -> Found<usize> {
    let func = ix.func(set_global)?;
    let mut candidates = Vec::new();
@@ -607,8 +990,11 @@ fn locate_sync_pool(
       for (idx, pair) in calls.windows(2).enumerate() {
          if pair[0] == set_global && pair[1] == sync_theme {
             for &callee in calls[idx + 2..].iter().take(3) {
-               if let Ok(cf) = ix.func(callee)
-                  && cf.calls().contains(&global)
+               // Later builds inline `App::global` into the pool sync.
+               if readers.contains(&callee)
+                  || ix
+                     .func(callee)
+                     .is_ok_and(|cf| cf.calls().iter().any(|call| readers.contains(call)))
                {
                   candidates.push(callee);
                }
@@ -619,6 +1005,33 @@ fn locate_sync_pool(
    candidates.sort_unstable();
    candidates.dedup();
    one("ManaTheme sync_pool", &candidates)
+}
+
+/// Locates the window pool's setter: of the callees of `set_global`'s callers
+/// that also sync the pool, the one besides `sync_pool` that compares themes
+/// with `ManaTheme::eq` (`eqs`), which it does to skip storing an unchanged
+/// theme.
+fn locate_pool_set(
+   ix: &Index<'_>,
+   set_global: usize,
+   sync_pool: usize,
+   eqs: &[usize],
+) -> Found<usize> {
+   let func = ix.func(set_global)?;
+   let mut callees = Vec::new();
+   for caller in func.callers() {
+      let calls = caller.calls();
+      if calls.contains(&sync_pool) {
+         callees.extend(calls.into_iter().filter(|&callee| callee != sync_pool));
+      }
+   }
+   callees.sort_unstable();
+   callees.dedup();
+   callees.retain(|&callee| {
+      ix.func(callee)
+         .is_ok_and(|cf| cf.calls().iter().any(|call| eqs.contains(call)))
+   });
+   one("ManaTheme pool_set", &callees)
 }
 
 /// Decodes `(arc_colors_data, arc_theme_colors)` from the tag-2 / tag-1 branch
@@ -759,13 +1172,16 @@ fn find_gradient_tag(
    })
 }
 
-/// Decodes `(base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none)`
-/// from `PartialEq::eq::<ManaTheme>`, called by GPUI's `ManaTheme` global observers.
+/// `(base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none)`.
+type EqLayout = (usize, usize, usize, usize, u8);
+
+/// Decodes the [`EqLayout`] from `PartialEq::eq::<ManaTheme>`, called by
+/// GPUI's `ManaTheme` global observers, with every function it decodes from.
 fn decode_eq_layout(
    ix: &Index<'_>,
    global: Func<'_>,
    size: usize,
-) -> Found<(usize, usize, usize, usize, u8)> {
+) -> Found<(EqLayout, Vec<usize>)> {
    let arg0 = ix
       .isa
       .arg(0)
@@ -821,17 +1237,25 @@ fn decode_eq_layout(
          continue;
       };
       decoded.push((
-         base_theme,
-         arc_theme_colors,
-         arc_colors_data,
-         gradient_tag,
-         gradient_none,
+         (
+            base_theme,
+            arc_theme_colors,
+            arc_colors_data,
+            gradient_tag,
+            gradient_none,
+         ),
+         callee,
       ));
    }
 
-   decoded.sort_unstable();
-   decoded.dedup();
-   one("ManaTheme::eq layout", &decoded)
+   let eqs = decoded.iter().map(|&(_, eq)| eq).collect();
+   let mut layouts = decoded
+      .into_iter()
+      .map(|(layout, _)| layout)
+      .collect::<Vec<_>>();
+   layouts.sort_unstable();
+   layouts.dedup();
+   Ok((one("ManaTheme::eq layout", &layouts)?, eqs))
 }
 
 /// Renderer draw entrypoint and `Scene::quads` `Vec` offset for cross-platform
@@ -839,13 +1263,30 @@ fn decode_eq_layout(
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SceneDraw {
    /// `WgpuRenderer::draw` (Linux), `DirectXRenderer::draw` (Windows), or
-   /// `MetalRenderer::draw` (macOS), taking `(renderer, scene, ...)`.
+   /// `MetalRenderer::draw` (macOS), taking `(renderer, scene, ...)`. On
+   /// Windows builds that track damage it draws one damaged rect, and `entry`
+   /// calls it once per rect.
    pub draw:    usize,
+   /// Where the draw ending in `draw` starts, taking `&Scene` in the same
+   /// argument. Phoenix's Windows renderer diffs the scene against the last
+   /// frame and cuts background quads around the opaque quads above them
+   /// before it calls `draw`, so geometry must change here for both to see
+   /// it. Elsewhere it is `draw`.
+   pub entry:   usize,
    /// Byte offset of `Vec<Quad>` (`cap`, `ptr`, `len`) inside `gpui::Scene`.
    pub quads:   usize,
    /// Byte offset of `Vec<Shadow>` inside `gpui::Scene`, where the binary
    /// names it in its scene-size panic and confirms the `Shadow` layout.
    pub shadows: Option<usize>,
+   /// Byte offset of Discord's `Vec` of rounded clip shapes inside the scene,
+   /// 64-byte `[bounds, radii, bounds, radii]` entries a primitive names by
+   /// index. Only Phoenix's Windows renderer has them.
+   #[serde(default)]
+   pub clips:   Option<usize>,
+   /// Byte offset of `Vec<PolychromeSprite>` inside the scene, where the
+   /// panic names it.
+   #[serde(default)]
+   pub pictures: Option<usize>,
 }
 
 /// Locates the GPUI renderer's `draw(&mut self, scene: &Scene)` and
@@ -880,6 +1321,7 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    };
    let quad_idx = piece_idx(b"quads").ok_or("scene template has no quads")?;
    let shadow_idx = piece_idx(b"shadows");
+   let picture_idx = piece_idx(b"poly");
 
    // Only inspect loads before the template address load inside `formatter`.
    // When `formatter` returns a struct via hidden `sret`, `&Scene` shifts from
@@ -926,12 +1368,13 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
          matched.push((
             quads,
             shadow_idx.and_then(|idx| lens[idx].checked_sub(0x10)),
+            picture_idx.and_then(|idx| lens[idx].checked_sub(0x10)),
          ));
       }
    }
    matched.sort_unstable();
    matched.dedup();
-   let (quads, shadows) = one("Scene::quads offset", &matched)?;
+   let (quads, shadows, pictures) = one("Scene::quads offset", &matched)?;
 
    let draw = formatter.callers().one("renderer draw")?;
    // `draw` must read `Scene::quads` `ptr` or `len` through a register or
@@ -947,9 +1390,34 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
          draw.start
       ));
    }
+   if !strides_quads(ix, &draw, quads) {
+      return Err("renderer draw never scales quad indices by 160 bytes".to_owned());
+   }
+   verify_quad_layout(ix)?;
+   let shadows = shadows.filter(|&at| {
+      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
+   });
+   let (entry, clips) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      (scene_entry(ix, draw, scene_arg), clip_shapes(ix, &draw))
+   } else {
+      (draw.start, None)
+   };
+   Ok(SceneDraw {
+      draw: draw.start,
+      entry,
+      quads,
+      shadows,
+      clips,
+      pictures,
+   })
+}
+
+/// Whether `draw` or one of its direct callees scales quad indices by
+/// `size_of::<Quad>()`.
+fn strides_quads(ix: &Index<'_>, draw: &Func<'_>, quads: usize) -> bool {
    let mut candidates = draw.calls();
    candidates.push(draw.start);
-   let strided = candidates.into_iter().any(|addr| {
+   candidates.into_iter().any(|addr| {
       let Ok(func) = ix.func(addr) else {
          return false;
       };
@@ -960,19 +1428,114 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
       ix.image
          .read(func.start, func.end - func.start)
          .is_some_and(|body| has_x64_quad_stride(body, func.start as u64))
-   });
-   if !strided {
-      return Err("renderer draw never scales quad indices by 160 bytes".to_owned());
-   }
-   verify_quad_layout(ix)?;
-   let shadows = shadows.filter(|&at| {
-      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
-   });
-   Ok(SceneDraw {
-      draw: draw.start,
-      quads,
-      shadows,
    })
+}
+
+/// The scene's clip shapes, from the constant buffer upload `draw` reaches
+/// through one of its callees: it caps the scene's transforms at 1024 entries
+/// and its clip shapes at 256, the arrays its shaders declare, reading each
+/// `Vec`'s `len` from the `&Scene` it takes and the clips' `ptr` beside it.
+fn clip_shapes(ix: &Index<'_>, draw: &Func<'_>) -> Option<usize> {
+   const TRANSFORMS: u64 = 0x400;
+   const CLIPS: u64 = 0x100;
+   let mut uploads = draw
+      .calls()
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .flat_map(|callee| callee.calls())
+      .collect::<Vec<_>>();
+   uploads.sort_unstable();
+   uploads.dedup();
+   let mut found = Vec::new();
+   for func in uploads.into_iter().filter_map(|at| ix.func(at).ok()) {
+      let steps = func.steps();
+      for arg in (0..4).filter_map(|n| ix.isa.arg(n)) {
+         let capped = capped_fields(ix.isa, &steps, arg);
+         let len = |cap| {
+            capped
+               .iter()
+               .filter(move |&&(_, c)| c == Some(cap))
+               .map(|&(at, _)| at)
+         };
+         if len(TRANSFORMS).next().is_none() {
+            continue;
+         }
+         let ptr_read = |at: usize| capped.iter().any(|&(read, _)| read + 8 == at);
+         found.extend(
+            len(CLIPS)
+               .filter(|&at| ptr_read(at))
+               .filter_map(|at| at.checked_sub(0x10)),
+         );
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   one("Scene clip shapes", &found).ok()
+}
+
+/// Every word `steps` load from `[arg + offset]`, with the bound a `cmp` right
+/// after the load holds it to.
+fn capped_fields(isa: Isa, steps: &[Step], arg: Reg) -> Vec<(usize, Option<u64>)> {
+   let mut loads = Vec::new();
+   follow(isa, steps, arg, |step, holds| {
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(base)
+         && let Ok(offset) = usize::try_from(offset)
+      {
+         loads.push((step.at, reg, offset));
+      }
+   });
+   loads
+      .into_iter()
+      .map(|(at, reg, offset)| {
+         let mut next = steps.iter().skip_while(|step| step.at <= at).take(2);
+         let cap = next.find_map(|step| {
+            match step.op {
+               Op::Cmp { reg: cmp, value } if cmp == reg => Some(value),
+               _ => None,
+            }
+         });
+         (offset, cap)
+      })
+      .collect()
+}
+
+/// Climbs from `draw` through its callers while exactly one of them hands it
+/// the `&Scene` it got itself, in the same register. On 2.0.100825 that is the
+/// per-frame half of `DirectXRenderer::draw`, then `DirectXRenderer::draw`,
+/// then the window's `draw`, which only a vtable calls. It stops below a
+/// caller that reads a stack argument, since the detour forwards only the four
+/// register arguments.
+fn scene_entry<'ix>(ix: &'ix Index<'ix>, draw: Func<'ix>, scene: Reg) -> usize {
+   let mut entry = draw;
+   // A longer chain is no longer the renderer's.
+   for _ in 0..6 {
+      let callers = entry.callers().filter(|caller| {
+         caller.start != entry.start && passes_arg(ix, caller, entry.start, scene)
+      });
+      let Ok(caller) = callers.one("scene draw caller") else {
+         break;
+      };
+      if crate::locate::stack_arity(ix, &caller).is_some_and(|args| args > 4) {
+         break;
+      }
+      entry = caller;
+   }
+   entry.start
+}
+
+/// Whether `func` calls `callee` with its own `arg` still in that register.
+fn passes_arg(ix: &Index<'_>, func: &Func<'_>, callee: usize, arg: Reg) -> bool {
+   let mut passes = false;
+   follow(ix.isa, &func.steps(), arg, |step, holds| {
+      passes |= step.op == Op::Call(callee) && holds(arg);
+   });
+   passes
 }
 
 /// Whether `draw` or one of its direct callees reads `[scene + disp]` for one
@@ -1132,6 +1695,22 @@ fn shadow_layout_confirmed(ix: &Index<'_>) -> bool {
          (b"pad", 108),
       ],
    )
+}
+
+/// Whether GPUI's 96-byte `PolychromeSprite` keeps `corner_radii` at `+80` in
+/// the Windows shaders.
+#[cfg(x86_desktop)]
+pub(super) fn picture_layout_confirmed(ix: &Index<'_>) -> bool {
+   reflects_layout(ix, &[
+      (b"order", 0),
+      (b"pad", 4),
+      (b"tile", 8),
+      (b"grayscale", 40),
+      (b"opacity", 44),
+      (b"bounds", 48),
+      (b"content_mask", 64),
+      (b"corner_radii", 80),
+   ])
 }
 
 /// Whether some copy of a shader struct the binary carries lists `wgsl`
@@ -1300,8 +1879,11 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
    verify_quad_layout(ix)?;
    Ok(SceneDraw {
       draw: draw.start,
+      entry: draw.start,
+      clips: None,
       quads,
       shadows: None,
+      pictures: None,
    })
 }
 
@@ -1413,7 +1995,9 @@ fn find_x64_quads_offset(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
       let Some(quads) = disp.checked_sub(8).and_then(|at| usize::try_from(at).ok()) else {
          continue;
       };
-      let len = disp + 8;
+      let Some(len) = disp.checked_add(8) else {
+         continue;
+      };
       let near = &insns[at.saturating_sub(NEAR)..(at + NEAR).min(insns.len())];
       if !near.iter().any(|insn| field(insn) == Some((base, len))) {
          continue;

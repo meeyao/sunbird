@@ -37,6 +37,12 @@ pub enum Insn {
       imm:  usize,
       wide: bool,
    },
+   /// `cmn rn, #imm`, `adds xzr/wzr, rn, #imm`: a compare with `-imm`.
+   CmnImm {
+      rn:   Reg,
+      imm:  usize,
+      wide: bool,
+   },
    /// `cmp rn, rm`, `subs xzr/wzr, rn, rm` with no shift.
    CmpReg {
       rn:   Reg,
@@ -162,10 +168,6 @@ pub enum Insn {
 pub mod cond {
    pub const EQ: u8 = 0;
    pub const NE: u8 = 1;
-   pub const HS: u8 = 2;
-   pub const LO: u8 = 3;
-   pub const HI: u8 = 8;
-   pub const LS: u8 = 9;
 }
 
 const fn sign_extend(value: u32, bits: u32) -> isize {
@@ -232,6 +234,16 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          let shift = (word >> 22) & 1;
          let imm = ((word >> 10) & 0xFFF) as usize;
          Insn::CmpImm {
+            rn,
+            imm: imm << (12 * shift),
+            wide,
+         }
+      },
+      // adds (immediate) to the zero register: cmn.
+      _ if word & 0x7F80_0000 == 0x3100_0000 && rd == 31 => {
+         let shift = (word >> 22) & 1;
+         let imm = ((word >> 10) & 0xFFF) as usize;
+         Insn::CmnImm {
             rn,
             imm: imm << (12 * shift),
             wide,
@@ -394,12 +406,6 @@ pub fn decode_all(code: &[u8], pc: usize) -> impl Iterator<Item = (usize, Insn)>
       })
 }
 
-/// The instruction at `addr`.
-#[must_use]
-pub fn decode_at(image: &Image<'_>, addr: usize) -> Option<Insn> {
-   image.read_u32(addr).map(|word| decode(word, addr))
-}
-
 /// Decodes up to `count` arm64 instructions starting at `pc` into `(addr, text)`.
 #[must_use]
 pub fn disasm(code: &[u8], pc: usize, count: usize) -> Vec<(usize, String)> {
@@ -468,6 +474,7 @@ fn format_insn(word: u32, pc: usize) -> String {
       Insn::Adr { rd, target } => format!("adr {}, {target:#x}", x(rd, true)),
       Insn::AddImm { rd, rn, imm } => format!("add {}, {}, #{imm:#x}", sp(rd), sp(rn)),
       Insn::CmpImm { rn, imm, wide } => format!("cmp {}, #{imm:#x}", x(rn, wide)),
+      Insn::CmnImm { rn, imm, wide } => format!("cmn {}, #{imm:#x}", x(rn, wide)),
       Insn::CmpReg { rn, rm, wide } => format!("cmp {}, {}", x(rn, wide), x(rm, wide)),
       Insn::Load {
          rt,
@@ -841,6 +848,54 @@ pub fn pass_x3_stub(detour: usize, slot: usize) -> [u8; 32] {
    stub
 }
 
+/// Code that sends each of `calls`, a return address with its detour, to that
+/// detour.
+///
+/// Every other caller goes to the word at `slot`. It tells them by `x30`, and
+/// clobbers only `x16` and the flags, which a call may.
+#[must_use]
+pub fn call_stub(calls: &[(usize, usize)], slot: usize) -> Vec<u8> {
+   const WORDS: usize = 5;
+   let literal = |at: usize, pool: usize, index: usize| {
+      let words = u32::try_from(pool + index * 2 - at).unwrap_or(0);
+      0x5800_0000 | words << 5 | 16
+   };
+   let tail = calls.len() * WORDS;
+   let pool = (tail + 3).next_multiple_of(2);
+   let mut words = Vec::with_capacity(pool);
+   for index in 0..calls.len() {
+      let at = words.len();
+      words.extend([
+         literal(at, pool, index * 2),         // ldr x16, the return address
+         0xEB10_03DF,                          // cmp x30, x16
+         0x5400_0061,                          // b.ne #12, the next call
+         literal(at + 3, pool, index * 2 + 1), // ldr x16, its detour
+         0xD61F_0200,                          // br x16
+      ]);
+   }
+   words.extend([
+      literal(tail, pool, calls.len() * 2), // ldr x16, slot
+      0xF940_0210,                          // ldr x16, [x16]
+      0xD61F_0200,                          // br x16
+   ]);
+   words.resize(pool, NOP);
+   let mut code = words
+      .iter()
+      .flat_map(|word| word.to_le_bytes())
+      .collect::<Vec<u8>>();
+   for word in calls
+      .iter()
+      .flat_map(|&call| <[usize; 2]>::from(call))
+      .chain([slot])
+   {
+      code.extend((word as u64).to_le_bytes());
+   }
+   code
+}
+
+/// `nop`.
+const NOP: u32 = 0xD503_201F;
+
 /// `mov xd, xm`.
 const fn mov(d: u32, m: u32) -> u32 {
    0xAA00_03E0 | (m << 16) | d
@@ -849,7 +904,8 @@ const fn mov(d: u32, m: u32) -> u32 {
 /// Code that calls `target`, which returns through `x8`, the x86-64 way.
 ///
 /// The runtime is written for x86-64's convention: the return slot comes
-/// first, the arguments follow (up to seven), and the slot comes back in `x0`.
+/// first, the arguments follow (up to eight, the eighth on the stack), and the
+/// slot comes back in `x0`.
 #[must_use]
 pub fn sret_caller(target: usize) -> Vec<u8> {
    let mut words = vec![
@@ -861,6 +917,8 @@ pub fn sret_caller(target: usize) -> Vec<u8> {
    ];
    words.extend((0..7).map(|reg| mov(reg, reg + 1)));
    words.extend([
+      0xF940_13E7, // ldr x7, [sp, #32]: the caller's first stack word
+      NOP,         // keeps the target below 8-byte aligned
       0x5800_00D0, // ldr x16, #24: the target below
       0xD63F_0200, // blr x16
       mov(0, 19),
@@ -898,6 +956,37 @@ pub fn sret_callee(detour: usize, return_arg: Option<u32>) -> Vec<u8> {
    code
 }
 
+/// [`sret_callee`] for a function that reads all eight argument registers.
+///
+/// It calls `detour` instead of jumping there, so `x7` can follow the slot and
+/// `x0` to `x6` as the ninth argument, on the stack, where [`sret_caller`]
+/// reads it back.
+#[must_use]
+pub fn sret_callee_full(detour: usize) -> Vec<u8> {
+   let mut words = vec![
+      0xD100_83FF, // sub sp, sp, #32
+      0xA901_7BFD, // stp x29, x30, [sp, #16]
+      0x9100_43FD, // add x29, sp, #16
+      0xF900_03E7, // str x7, [sp]
+   ];
+   words.extend((1..8).rev().map(|reg| mov(reg, reg - 1)));
+   words.extend([
+      mov(0, 8),
+      0x5800_00D0, // ldr x16, #24: the detour below
+      0xD63F_0200, // blr x16
+      0xA941_7BFD, // ldp x29, x30, [sp, #16]
+      0x9100_83FF, // add sp, sp, #32
+      0xD65F_03C0, // ret
+      NOP,         // keeps the detour below 8-byte aligned
+   ]);
+   let mut code = words
+      .iter()
+      .flat_map(|word| word.to_le_bytes())
+      .collect::<Vec<u8>>();
+   code.extend((detour as u64).to_le_bytes());
+   code
+}
+
 /// The argument registers an [`observe_stub`] saves for its observer, as they
 /// were on entry.
 #[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
@@ -929,7 +1018,6 @@ pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
 #[must_use]
 pub fn observe_stub(observer: usize, ctx: usize, slot: usize) -> Vec<u8> {
    const FRAME: u32 = 0xD0;
-   const NOP: u32 = 0xD503_201F;
    let pair = |base: u32, scale: u32, first: u32, second: u32, at: u32| {
       base | ((at / scale) & 0x7F) << 15 | second << 10 | 31 << 5 | first
    };
@@ -1030,6 +1118,94 @@ mod tests {
          u32::from_le_bytes(entry[28..32].try_into().unwrap()),
          mov(0, 8)
       );
+      let full = sret_callee_full(0x42);
+      let ldr = full
+         .as_chunks::<4>()
+         .0
+         .iter()
+         .position(|&word| u32::from_le_bytes(word) == 0x5800_00D0)
+         .expect("loads its detour");
+      assert_eq!(full.len() % 8, 0);
+      assert_eq!(&full[ldr * 4 + 24..], 0x42u64.to_le_bytes());
+      assert_eq!(
+         u32::from_le_bytes(full[44..48].try_into().unwrap()),
+         mov(0, 8)
+      );
+   }
+
+   #[test]
+   fn call_stubs_load_their_literals() {
+      for calls in [&[(0x1004, 0x42)][..], &[(0x1004, 0x42), (0x2004, 0x43)]] {
+         let code = call_stub(calls, 0x99);
+         let loaded = code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &word)| {
+               let word = u32::from_le_bytes(word);
+               let from = (at + (word >> 5 & 0x7_FFFF) as usize) * 4;
+               (word & 0xFF00_001F == 0x5800_0010).then(|| {
+                  assert_eq!(from % 8, 0);
+                  usize::from_le_bytes(code[from..from + 8].try_into().unwrap())
+               })
+            })
+            .collect::<Vec<_>>();
+         let wanted = calls
+            .iter()
+            .flat_map(|&call| <[usize; 2]>::from(call))
+            .chain([0x99])
+            .collect::<Vec<_>>();
+         assert_eq!(loaded, wanted);
+      }
+   }
+
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[test]
+   fn call_stubs_tell_calls_apart() {
+      use std::sync::atomic::{
+         AtomicUsize,
+         Ordering,
+      };
+
+      extern "C" fn original(value: usize) -> usize {
+         value + 1
+      }
+      extern "C" fn detour(value: usize) -> usize {
+         value + 2
+      }
+      let callee = AtomicUsize::new(0);
+      let calls_it = || {
+         let words: [u32; 6] = [
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+            0x5800_00B0, // ldr x16, #20: the cell below
+            0xF940_0210, // ldr x16, [x16]
+            0xD63F_0200, // blr x16
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+         ];
+         let mut code = words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<u8>>();
+         code.extend((callee.as_ptr().addr() as u64).to_le_bytes());
+         crate::image::jit_copy(&code).expect("executable memory")
+      };
+      let (hooked, other) = (calls_it(), calls_it());
+      let slot = original as *const () as usize;
+      let stub = call_stub(
+         &[(hooked + 16, detour as *const () as usize)],
+         std::ptr::from_ref(&slot).addr(),
+      );
+      callee.store(
+         crate::image::jit_copy(&stub).expect("executable memory"),
+         Ordering::Release,
+      );
+      // SAFETY: both hold the code above, which keeps the argument and returns
+      // what the stub's target does.
+      let [hooked, other] = [hooked, other]
+         .map(|code| unsafe { std::mem::transmute::<usize, extern "C" fn(usize) -> usize>(code) });
+      assert_eq!((hooked(1), other(1)), (3, 2));
    }
 
    #[test]
@@ -1055,6 +1231,16 @@ mod tests {
       assert_eq!(decode(0xD65F_03C0, 0), Insn::Ret);
       assert_eq!(decode(0x7100_081F, 0), Insn::CmpImm {
          rn:   0,
+         imm:  2,
+         wide: false,
+      });
+      assert_eq!(decode(0xB100_041F, 0), Insn::CmnImm {
+         rn:   0,
+         imm:  1,
+         wide: true,
+      });
+      assert_eq!(decode(0x3100_091F, 0), Insn::CmnImm {
+         rn:   8,
          imm:  2,
          wide: false,
       });

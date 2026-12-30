@@ -39,8 +39,14 @@ use crate::{
 const MEMBER_ID: &[u8] = b"member-{}-{}";
 const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
+/// Discord's text style for member and author names, which `header::name_style`
+/// reads from the message header.
+const NAME_STYLE: u64 = 19;
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
+/// How far from formatting `member-{}-{}` a row loads the id, which 101557
+/// hashes into the element id first.
+const ID_REACH: usize = 32;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -53,27 +59,39 @@ const SAVED: [(Reg, Register); 5] = [
    (15, Register::R15),
 ];
 
-/// The member list's row renderer, the function formatting `member-{}-{}`.
+/// The member list's row renderer, the function formatting `member-{}-{}`,
+/// or with [`MemberName::Builder`] the function building the member's name.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemberRow {
-   pub func: usize,
-   /// `[env+env]` of the name closure points at the member's user id.
-   pub env:  usize,
-   pub name: MemberName,
+   pub func:   usize,
+   pub name:   MemberName,
+   /// Integer argument index for the outer row's Window, verified at `current_view`.
+   pub window: Option<usize>,
 }
 
 /// Where the member's name joins its row.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum MemberName {
    /// The name closure's `Div::child(sret, div, &name)` calls, one per branch.
-   /// `[frame+closure_slot]` holds the environment, or `frame` is it.
+   /// `[frame+closure_slot]` holds the environment, or `frame` is it, and
+   /// `[env+env]` points at the member's user id.
    Calls {
       sites:        Vec<usize>,
       frame:        Frame,
       closure_slot: Option<usize>,
+      env:          usize,
    },
-   /// The name closure, `(sret: x8, row: x0, env: x1) -> Div`.
-   Closure(usize),
+   /// The name closure, `(sret: x8, row: x0, env: x1) -> Div`, whose
+   /// `[env+env]` points at the member's user id.
+   Closure { closure: usize, env: usize },
+   /// Every call to the row's name builder, `(user id, ..) -> node`, which
+   /// reads `stack_args` words of arguments from the stack, and after each the
+   /// call adding its node to the row, `(row, &parts) -> row`.
+   Builder {
+      sites:      Vec<usize>,
+      stack_args: usize,
+      adds:       Vec<usize>,
+   },
 }
 
 /// The DM list's row renderer and its call adding the name box. The
@@ -85,6 +103,8 @@ pub struct DmRow {
    pub some:      usize,
    pub user:      usize,
    pub recipient: Recipient,
+   /// x86 offset of the Window spill in the frame handed to the name hook.
+   pub window: Option<usize>,
 }
 
 /// What [`DmRow`]'s `some` and `user` are offsets into.
@@ -95,6 +115,17 @@ pub enum Recipient {
    /// The row's props, its second argument. `child` is
    /// `Div::child::<AnyElement>`, matched by its return to the call.
    Props { child: usize },
+}
+
+/// The member list's other row renderer where [`MemberName::Calls`] rows are
+/// GPUI views: a row with no activity or status skips the view and builds a
+/// node, adding the name to its row with `(row, name) -> row`.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeRow {
+   pub add:   usize,
+   /// `[frame+id]` holds the member's user id at `add`.
+   pub frame: Frame,
+   pub id:    usize,
 }
 
 /// A function's steps with the registers before each.
@@ -132,6 +163,285 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
    crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
       member_row_in(ix, func, &anchors, env_arg, id_arg)
    })
+   .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
+}
+
+/// Locates [`MemberName::Builder`]: each row loads its user id from a frame
+/// slot next to formatting `member-{}-{}`, itself or through a helper, and
+/// hands the same slot to one name builder as its first argument.
+fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
+   let first = ix.isa.arg(0).ok_or("no argument registers")?;
+   let formatters = loaders(ix, anchors);
+   let starts = formatters.iter().map(|func| func.start).collect::<Vec<_>>();
+   let mut rows = formatters
+      .iter()
+      .flat_map(|func| func.flat_callers().iter().copied().collect::<Vec<_>>())
+      .chain(formatters.iter().copied())
+      .collect::<Vec<_>>();
+   rows.sort_unstable_by_key(|func| func.start);
+   rows.dedup_by_key(|func| func.start);
+   let mut builders = rows
+      .iter()
+      .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   let mut counts = builders
+      .chunk_by(|a, b| a == b)
+      .map(|run| (run.len(), run[0]))
+      .collect::<Vec<_>>();
+   // A style setter on 2.0.101321's Linux build takes the same slot in as many
+   // rows, and is called from many other places too, as 101557's element id
+   // hashing is.
+   let only_rows = |&(rows, builder): &(usize, usize)| {
+      ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
+   };
+   if counts.iter().any(only_rows) {
+      counts.retain(only_rows);
+   }
+   let most = counts.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
+   let leaders = counts
+      .into_iter()
+      .filter(|&(rows, _)| rows == most && rows >= 2)
+      .collect::<Vec<_>>();
+   let &[(_, builder)] = &leaders[..] else {
+      return Err(format!(
+         "member name builder matched {} times",
+         leaders.len()
+      ));
+   };
+   let func = ix.func(builder)?;
+   let sites = func.flat_call_sites();
+   let mut adds = Vec::new();
+   for row in func.flat_callers().iter() {
+      let code = Code::new(ix, row.flat_steps());
+      for built in (0..code.steps.len()).filter(|&at| callee(&code.steps[at]) == Some(builder)) {
+         let add = adds_name(ix.isa, &code, built)
+            .or_else(|| adds_kept_name(ix.isa, &code, built))
+            .ok_or_else(|| {
+               format!(
+                  "no row adds the member name built at {:#x}",
+                  code.steps[built].at
+               )
+            })?;
+         // arm64 hooks the adds at their entries.
+         if let Some(target) = callee(&code.steps[add]) {
+            super::entry_hookable(ix, target)?;
+         }
+         adds.push(code.steps[add].at);
+      }
+   }
+   if matches!(ix.isa, Isa::X86_64 { .. })
+      && let Some(site) = sites
+         .iter()
+         .chain(&adds)
+         .find(|&&site| !matches!(ix.image.read(site, 2), Some([0xE8, _] | [0xFF, 0x15])))
+   {
+      return Err(format!("member name call at {site:#x} cannot be hooked"));
+   }
+   super::entry_hookable(ix, builder)?;
+   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
+   let stack_args = super::stack_arity(ix, &func).map_or(0, |args| args - registers);
+   Ok(MemberRow {
+      func:   builder,
+      name:   MemberName::Builder {
+         sites,
+         stack_args,
+         adds,
+      },
+      window: None,
+   })
+}
+
+/// The functions `row` calls with the id it formats `member-{}-{}` from, by
+/// value as their first argument, apart from the formatting itself.
+fn handed_id(
+   ix: &Index<'_>,
+   row: &Func<'_>,
+   anchors: &[usize],
+   formatters: &[usize],
+   first: Reg,
+) -> Vec<usize> {
+   let code = Code::new(ix, row.flat_steps());
+   let uses = code
+      .steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| {
+         loaded(step).is_some_and(|target| anchors.contains(&target))
+            || callee(step).is_some_and(|target| formatters.contains(&target))
+      })
+      .map(|(at, _)| at)
+      .collect::<Vec<_>>();
+   let within = |at: usize, reach: usize| {
+      uses
+         .iter()
+         .any(|&used| at + reach >= used && at <= used + reach)
+   };
+   let formats = |at: usize| within(at, NEAR);
+   let mut ids = uses
+      .iter()
+      .filter_map(|&at| hashed_id(ix.isa, &code, at))
+      .collect::<Vec<_>>();
+   if ids.is_empty() {
+      ids.extend(
+         (0..code.steps.len())
+            .filter(|&at| within(at, ID_REACH))
+            .filter_map(|at| {
+               let (_, base, offset) = load(&code.steps[at])?;
+               code.stack(at, base, offset)
+            }),
+      );
+   }
+   let mut called = code
+      .steps
+      .iter()
+      .enumerate()
+      .filter(|&(at, _)| !formats(at))
+      .filter_map(|(at, step)| {
+         let target = callee(step).filter(|target| !formatters.contains(target))?;
+         match code.regs[at][usize::from(first)] {
+            Val::Spilled { slot, bias: 0 } if ids.contains(&slot) => Some(target),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   called.sort_unstable();
+   called.dedup();
+   called
+}
+
+/// The two branches hashing a member id, with or without a second component.
+/// Both call the same writer on the same state, and only the first hashes the
+/// extra word. A wrapper taking a reference can copy the id into a tuple.
+fn hashed_id(isa: Isa, code: &Code, anchor: usize) -> Option<isize> {
+   let first = usize::from(isa.arg(0)?);
+   let second = usize::from(isa.arg(1)?);
+   let mut calls = (anchor.saturating_sub(100)..anchor)
+      .rev()
+      .filter_map(|at| Some((at, callee(&code.steps[at])?)));
+   let (last, tail) = calls.next()?;
+   let (extra, word) = calls.next()?;
+   let (start, head) = calls.next()?;
+   let state @ Val::Stack(_) = code.regs[extra][first] else {
+      return None;
+   };
+   let args = |at: usize| (code.regs[at][first], code.regs[at][second]);
+   if head != tail || head == word || args(start) != args(last) {
+      return None;
+   }
+   let slot = match args(start) {
+      (writer, Val::Spilled { slot, bias: 0 }) if writer == state => slot,
+      (Val::Stack(tuple), writer) if writer == state => tuple,
+      _ => return None,
+   };
+   // ARM64 can inline the wrapper, reloading the word from the tuple.
+   let copied = |call: usize| {
+      (call.saturating_sub(ID_REACH)..call).rev().find_map(|at| {
+         let (value, base, offset) = store(&code.steps[at])?;
+         (code.stack(at, base, offset) == Some(slot)).then_some(code.regs[at][usize::from(value)])
+      })
+   };
+   let source = copied(start);
+   if source != copied(last) {
+      return None;
+   }
+   let id = match source {
+      Some(Val::Spilled { slot: id, bias: 0 }) => id,
+      None if args(start).0 == state => slot,
+      _ => return None,
+   };
+   // Spilled also tracks the shorter second component. Only the id is a u64.
+   (start.saturating_sub(ID_REACH)..start).find_map(|at| {
+      let (_, base, offset) = load(&code.steps[at])?;
+      code.stack(at, base, offset).filter(|&slot| slot == id)
+   })
+}
+
+/// The call adding the node the builder call at `built` returned to the row:
+/// the row spills the node, copies it into a frame struct, and hands the
+/// struct's address to the next call as its second argument. Linux
+/// 2.0.100825 keeps the node in a callee-saved register instead, storing it
+/// into the struct straight from there.
+fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
+   let second = isa.arg(1)?;
+   let end = code.steps.len();
+   let stored_within = |from: usize, reach: usize, reg: Reg| {
+      (from + 1..end.min(from + reach))
+         .take_while(|&at| at == from + 1 || code.steps[at - 1].writes & 1 << reg == 0)
+         .find_map(|at| {
+            let (value, base, offset) = store(&code.steps[at])?;
+            (value == reg)
+               .then(|| code.stack(at, base, offset))
+               .flatten()
+               .map(|slot| (at, slot))
+         })
+   };
+   let stored = |from: usize, reg: Reg| stored_within(from, NEAR, reg);
+   let reloaded = || {
+      let (spilled, slot) = stored(built, isa.ret())?;
+      (spilled + 1..end.min(spilled + CHILD_REACH)).find_map(|at| {
+         let (reg, base, offset) = load(&code.steps[at])?;
+         (code.stack(at, base, offset) == Some(slot)).then_some((at, reg))
+      })
+   };
+   let held = || {
+      (built + 1..end.min(built + NEAR)).find_map(|at| {
+         match code.steps[at].op {
+            Op::Move { dst, src }
+               if src == isa.ret() && SAVED.iter().any(|&(reg, _)| reg == dst) =>
+            {
+               Some((at, dst))
+            },
+            _ => None,
+         }
+      })
+   };
+   let (copied, field) = reloaded()
+      .and_then(|(loaded, reg)| stored(loaded, reg))
+      .or_else(|| {
+         let (moved, reg) = held()?;
+         stored_within(moved, CHILD_REACH, reg)
+      })?;
+   (copied + 1..end.min(copied + CALL_REACH))
+      .find(|&at| callee(&code.steps[at]).is_some())
+      .filter(|&at| {
+         matches!(code.regs[at][usize::from(second)], Val::Stack(start) if (0..0x40).contains(&(field - start)))
+      })
+}
+
+/// [`adds_name`] where macOS 2.0.100825 keeps the node in a callee-saved
+/// register instead of spilling it, and copies it from there into the parts.
+fn adds_kept_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
+   if isa != Isa::Aarch64 {
+      return None;
+   }
+   let second = isa.arg(1)?;
+   let end = code.steps.len();
+   let (moved, kept) = (built + 1..end.min(built + NEAR)).find_map(|at| {
+      match code.steps[at].op {
+         Op::Move { dst, src } if src == isa.ret() && (19..=28).contains(&dst) => Some((at, dst)),
+         _ => None,
+      }
+   })?;
+   let mut field = None;
+   for at in moved + 1..end.min(moved + CHILD_REACH) {
+      if let Some((value, base, offset)) = store(&code.steps[at])
+         && value == kept
+         && let Some(slot) = code.stack(at, base, offset)
+      {
+         field = Some((at, slot));
+         break;
+      }
+      if code.steps[at].writes & 1 << kept != 0 {
+         return None;
+      }
+   }
+   let (copied, field) = field?;
+   (copied + 1..end.min(copied + CALL_REACH))
+      .find(|&at| callee(&code.steps[at]).is_some())
+      .filter(|&at| {
+         matches!(code.regs[at][usize::from(second)], Val::Stack(start) if (0..0x40).contains(&(field - start)))
+      })
 }
 
 /// [`member_row`] in one function loading the id template.
@@ -184,18 +494,25 @@ fn member_row_in(
       .into_iter()
       .filter_map(|(closure, env)| {
          let name = match isa {
-            Isa::X86_64 { win64 } => name_calls(ix, closure, win64).ok()?,
-            _ => reads_user(ix, closure, env).then_some(MemberName::Closure(closure))?,
+            Isa::X86_64 { win64 } => name_calls(ix, closure, win64, env).ok()?,
+            _ => reads_user(ix, closure, env).then_some(MemberName::Closure { closure, env })?,
          };
          Some(MemberRow {
             func: func.start,
-            env,
             name,
+            window: None,
          })
       })
       .collect::<Vec<_>>();
    match rows.len() {
-      1 => Ok(rows.remove(0)),
+      1 => {
+         let mut row = rows.remove(0);
+         row.window = super::entry_hookable(ix, func.start)
+            .and_then(|()| super::gpui::current_view(ix))
+            .ok()
+            .and_then(|view| super::gpui::direct_arg(ix, &code.steps, view));
+         Ok(row)
+      },
       count => Err(format!("member name closure matched {count} times")),
    }
 }
@@ -203,7 +520,7 @@ fn member_row_in(
 /// The closure's `Div::child` calls adding the element its name row was
 /// returned into, in every branch. Styled names first wrap the name from the
 /// environment with the same `Div::child`, which those calls skip.
-fn name_calls(ix: &Index<'_>, closure: usize, win64: bool) -> Found<MemberName> {
+fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<MemberName> {
    let isa = ix.isa;
    let env_arg = isa.slot_arg(1).ok_or("no argument registers")?;
    let (frame_reg, frame) = x86_frame(win64);
@@ -267,6 +584,7 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool) -> Found<MemberName> 
       sites: sites.into_iter().map(|at| code.steps[at].at).collect(),
       frame,
       closure_slot,
+      env,
    })
 }
 
@@ -299,12 +617,141 @@ fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
    func.size() / 4 >= 100 && reads
 }
 
-/// Locates [`DmRow`]: the call adding the box built around the recipient's
-/// name to the row, which loads `dm-status` for the presence dot. ELF builds
-/// inline the box into the row.
-pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
-   let isa = ix.isa;
-   let element = isa.slot_arg(1).ok_or("no argument registers")?;
+/// Locates [`NodeRow`] in the function formatting `member-{}-{}` besides
+/// `view_row`.
+pub fn node_row(ix: &Index<'_>, view_row: usize) -> Found<NodeRow> {
+   let Isa::X86_64 { win64 } = ix.isa else {
+      return Err("node rows are located on x86 only".to_owned());
+   };
+   let anchors = ix.text(MEMBER_ID);
+   let rows = loaders(ix, &anchors)
+      .into_iter()
+      .filter(|func| func.start != view_row)
+      .collect::<Vec<_>>();
+   let [func] = rows[..] else {
+      return Err(format!("member node row matched {} times", rows.len()));
+   };
+   let code = Code::new(ix, func.flat_steps());
+   let id = node_row_id(ix.isa, &code, &anchors)?;
+   let add = node_row_add(ix.isa, &code)?;
+   if !hookable(ix, &code.steps[add]) {
+      return Err(format!("member node name add at {:#x} cannot be hooked", code.steps[add].at));
+   }
+   let (frame_reg, frame) = x86_frame(win64);
+   let Val::Stack(base) = code.regs[add][usize::from(frame_reg)] else {
+      return Err("member node row frame unknown at its name add".to_owned());
+   };
+   let id = usize::try_from(id - base).map_err(|_| "member node row id below its frame")?;
+   Ok(NodeRow {
+      add: code.steps[add].at,
+      frame,
+      id,
+   })
+}
+
+/// The frame slot of the id the node row formats `member-{}-{}` from: an
+/// 8-byte reload handed to the first call after the template, or stored next
+/// to it into an inlined formatter's arguments, after the previous call.
+fn node_row_id(isa: Isa, code: &Code, anchors: &[usize]) -> Found<isize> {
+   let template = code
+      .steps
+      .iter()
+      .position(|step| loaded(step).is_some_and(|target| anchors.contains(&target)))
+      .ok_or("member node row template load not found")?;
+   let calls = |at: &usize| callee(&code.steps[*at]).is_some();
+   let call = (template..code.steps.len())
+      .find(calls)
+      .ok_or("member node row formats nothing")?;
+   let near = template.saturating_sub(NEAR);
+   let start = (near..template).rfind(calls).map_or(near, |at| at + 1);
+   let handed = (0..6).filter_map(|n| isa.arg(n)).filter_map(|reg| {
+      let set = (start..call)
+         .rev()
+         .find(|&at| code.steps[at].writes & 1 << reg != 0)?;
+      let (loaded, base, offset) = load(&code.steps[set])?;
+      (loaded == reg).then(|| code.stack(set, base, offset)).flatten()
+   });
+   let stored = (start..call).filter_map(|at| {
+      let (value, ..) = store(&code.steps[at])?;
+      match code.regs[at][usize::from(value)] {
+         Val::Spilled { slot, bias: 0 } => Some(slot),
+         _ => None,
+      }
+   });
+   let mut slots = handed.chain(stored).collect::<Vec<_>>();
+   slots.sort_unstable();
+   slots.dedup();
+   match slots[..] {
+      [slot] => Ok(slot),
+      _ => Err(format!("member node row id matched {} slots", slots.len())),
+   }
+}
+
+/// The call adding the name node to its row: the node given the name's text
+/// style, followed through the calls returning it restyled, handed alone to
+/// a call as its second argument.
+fn node_row_add(isa: Isa, code: &Code) -> Found<usize> {
+   let (Some(first), Some(second)) = (isa.arg(0), isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let styled = (0..code.steps.len())
+      .filter(|&at| {
+         callee(&code.steps[at]).is_some()
+            && code.regs[at][usize::from(second)] == Val::Imm(NAME_STYLE)
+      })
+      .collect::<Vec<_>>();
+   let [styled] = styled[..] else {
+      return Err(format!("member node name style matched {} times", styled.len()));
+   };
+   let ret = isa.ret();
+   let mut holds = 1_u32 << ret;
+   let mut spills = Vec::<isize>::new();
+   for at in styled + 1..code.steps.len().min(styled + CHILD_REACH) {
+      let step = &code.steps[at];
+      let held = |reg: Reg| holds & 1 << reg != 0;
+      if callee(step).is_some() {
+         let returns = held(first);
+         if !returns && held(second) {
+            return Ok(at);
+         }
+         holds &= !isa.caller_saved();
+         if returns {
+            holds |= 1 << ret;
+         }
+         continue;
+      }
+      let alias = match step.op {
+         Op::Move { dst, src } if held(src) => Some(dst),
+         _ => {
+            if let Some((value, base, offset)) = store(step)
+               && held(value)
+            {
+               spills.extend(code.stack(at, base, offset));
+            }
+            load(step)
+               .filter(|&(_, base, offset)| {
+                  code.stack(at, base, offset).is_some_and(|slot| spills.contains(&slot))
+               })
+               .map(|(reg, ..)| reg)
+         },
+      };
+      holds &= !step.writes;
+      if let Some(dst) = alias {
+         holds |= 1 << dst;
+      }
+   }
+   Err("member node name add not found".to_owned())
+}
+
+struct DmRender<'ix> {
+   row:      Func<'ix>,
+   name_box: Func<'ix>,
+   boxes:    Vec<usize>,
+   status:   Vec<usize>,
+   inlined:  bool,
+}
+
+fn dm_render<'ix>(ix: &'ix Index<'_>) -> Found<DmRender<'ix>> {
    let boxes = ix.text(DM_NAME_BOX);
    let name_box = one_loader(ix, &boxes, "DM name box")?;
    let status = ix
@@ -327,6 +774,32 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
    if !loads_status(&row) {
       return Err("DM row does not load dm-status".to_owned());
    }
+   Ok(DmRender {
+      row,
+      name_box,
+      boxes,
+      status,
+      inlined,
+   })
+}
+
+pub(super) fn dm_app_accessor(ix: &Index<'_>) -> Option<usize> {
+   super::gpui::context_app_accessor(ix, &dm_render(ix).ok()?.row)
+}
+
+/// Locates [`DmRow`]: the call adding the box built around the recipient's
+/// name to the row, which loads `dm-status` for the presence dot. ELF builds
+/// inline the box into the row.
+pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+   let isa = ix.isa;
+   let element = isa.slot_arg(1).ok_or("no argument registers")?;
+   let DmRender {
+      row,
+      name_box,
+      boxes,
+      status,
+      inlined,
+   } = dm_render(ix)?;
    let code = Code::new(ix, row.flat_steps());
    let box_steps = name_box.flat_steps();
    let anchor = code
@@ -368,19 +841,29 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
             + 4
       },
    };
-   let (some, user, recipient) = if let Isa::X86_64 { win64 } = isa {
+   let (some, user, recipient, window) = if let Isa::X86_64 { win64 } = isa {
       if !hookable(ix, &code.steps[call]) {
          return Err("DM name child call cannot be hooked".to_owned());
       }
       let (base, frame) = x86_frame(win64);
       let at = code.steps.iter().position(|step| status.contains(&step.at));
       let (some, user) = at
-         .and_then(|at| option_user(&code.steps, at, base))
+         .and_then(|at| {
+            option_user(&code.steps, at, base).or_else(|| {
+               (win64 && at < call)
+                  .then(|| saved_option_user(ix, &code.steps[..call], at, base))
+                  .flatten()
+            })
+         })
          .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
-      (some, user, Recipient::Frame(frame))
+      let window = isa.slot_arg(2)
+         .filter(|_| super::gpui::context_app_accessor(ix, &row).is_some())
+         .and_then(|incoming| super::gpui::argument_spill(ix, &code.steps, call, base, incoming));
+      (some, user, Recipient::Frame(frame), window)
    } else {
-      let (some, user) = dm_props(isa, &code.steps).ok_or("DM recipient props not decoded")?;
-      (some, user, Recipient::Props { child })
+      let (some, user) = dm_props(isa, &code.steps)
+         .ok_or_else(|| format!("DM recipient props not decoded in {:#x}", row.start))?;
+      (some, user, Recipient::Props { child }, None)
    };
    Ok(DmRow {
       func: row.start,
@@ -388,6 +871,7 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
       some,
       user,
       recipient,
+      window,
    })
 }
 
@@ -415,6 +899,101 @@ fn is_child(ix: &Index<'_>, target: usize) -> bool {
       })
 }
 
+/// Windows 2.0.101989 loads the tag and id together but saves the tag later.
+/// The status reads the id, then the row reloads the saved tag. Require the
+/// matching pair from the same props and no reuse before the name is drawn.
+fn saved_option_user(
+   ix: &Index<'_>,
+   steps: &[Step],
+   anchor: usize,
+   base: Reg,
+) -> Option<(usize, usize)> {
+   let mut pairs = Vec::new();
+   for (at, triple) in steps.windows(3).enumerate() {
+      let (Some((tag, owner, 0)), Some((id, from, 8)), Some((src, frame, user))) =
+         (load(&triple[0]), load(&triple[1]), store(&triple[2]))
+      else {
+         continue;
+      };
+      if at + 2 >= anchor
+         || owner != from
+         || tag == owner
+         || tag == id
+         || src != id
+         || frame != base
+         || !steps[anchor..]
+            .iter()
+            .take(8)
+            .any(|s| matches!(load(s), Some((_, b, p)) if b == base && p == user))
+      {
+         continue;
+      }
+      let mut saved = Vec::new();
+      flow::follow(ix.isa, &steps[at + 1..], tag, |s, holds| {
+         if let Some((reg, b, offset)) = store(s)
+            && holds(reg)
+            && b == base
+         {
+            saved.push((s.at, offset));
+         }
+      });
+      if let [(site, some)] = saved[..]
+         && site < steps[anchor].at
+         && some != user
+         && some > 0
+         && user > 0
+         && some % 8 == 0
+         && user % 8 == 0
+         && steps[anchor..]
+            .iter()
+            .any(|s| matches!(load(s), Some((_, b, p)) if b == base && p == some))
+         && !steps[at + 3..].iter().any(|s| {
+            super::selectable::accesses(ix, s).iter().any(|a| {
+               let end = a.offset.saturating_add_unsigned(a.size);
+               let overlaps = |slot| a.offset < slot + 8 && end > slot;
+               a.write && a.base == base && (overlaps(user) || (s.at > site && overlaps(some)))
+            })
+         })
+      {
+         pairs.push((usize::try_from(some).ok()?, usize::try_from(user).ok()?));
+      }
+   }
+   crate::one("DM row tag and id", &pairs).ok()
+}
+
+#[test]
+fn saved_recipient_requires_both_words_intact() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   let saved = |owner: u8, tail: &[u8]| {
+      let mut code = vec![
+         0x48, 0x8B, owner, 0x48, 0x8B, 0x50 | owner, 8, // tag, id
+         0x48, 0x89, 0x55, 32, 0x48, 0x89, 0x45, 16, // save id, tag
+         0x48, 0x8B, 0x55, 32, 0x48, 0x8B, 0x45, 16, // reload both
+      ];
+      code.extend_from_slice(tail);
+      let end = BASE + code.len();
+      let image = image(Format::Pe, code);
+      let isa = Isa::X86_64 { win64: true };
+      let ix = Index::new(&image, isa);
+      saved_option_user(&ix, &op::decode(&image, isa, BASE, end), 4, 5)
+   };
+   assert_eq!(saved(1, &[0x89, 0x45, 24]), Some((16, 32)));
+   assert_eq!(saved(0, &[]), None); // the tag overwrote the props pointer
+   assert_eq!(saved(1, &[0x89, 0x45, 32]), None);
+   assert_eq!(saved(1, &[0xC6, 0x45, 23, 0]), None);
+   assert_eq!(saved(1, &[0x89, 0x45, 30]), None);
+   assert_eq!(saved(1, &[0x48, 0xC7, 0x45, 16, 0, 0, 0, 0]), None);
+}
+
 /// The frame slots after the `dm-status` load at `anchor`: the row copies the
 /// option from its props, `mov rax, [r]; mov [frame+some], rax; mov rax,
 /// [r+8]; mov [frame+user], rax`, and tests `cmp qword ptr [frame+some], 0`.
@@ -427,35 +1006,55 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
          _ => None,
       }
    };
-   let (_, user) = steps
-      .get(anchor..)?
-      .iter()
-      .take(8)
-      .find_map(|step| frame_slot(load(step)))?;
-   let at = steps
-      .iter()
-      .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
-   let (user_reg, _) = frame_slot(store(&steps[at]))?;
-   let [load_some, store_some, load_user] = steps.get(at.checked_sub(3)?..at)? else {
-      return None;
+   // macOS x86-64 2.0.101056 reloads the id into a register well before the
+   // load and stores that register, after an unrelated frame load. A byte
+   // load into it in between sits on another branch.
+   let held = |reg: Reg| {
+      steps[..anchor]
+         .iter()
+         .rfind(|step| step.writes & 1 << reg != 0 && !matches!(step.op, Op::Load { size: 1, .. }))
+         .and_then(|step| frame_slot(load(step)))
    };
-   let (some_reg, some) = frame_slot(store(store_some))?;
-   let (Some((tag, props, 0)), Some((id, from, 8))) = (load(load_some), load(load_user)) else {
-      return None;
-   };
-   if tag != some_reg || id != user_reg {
-      return None;
-   }
-   let tested = steps.iter().any(|step| {
-      step.op
-         == Op::CmpMem {
-            base,
-            offset: some,
-            size: 8,
-            value: 0,
-         }
+   let after = steps.get(anchor..)?.iter().take(8);
+   let loaded = after.clone().find_map(|step| frame_slot(load(step)));
+   let stored = after.clone().filter_map(|step| {
+      let (value, from, _) = store(step)?;
+      (from != base).then(|| held(value)).flatten()
    });
-   (props == from && tested).then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
+   loaded.into_iter().chain(stored).find_map(|(_, user)| {
+      let at = steps
+         .iter()
+         .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
+      let (user_reg, _) = frame_slot(store(&steps[at]))?;
+      let (id, from, 8) = load(steps.get(at.checked_sub(1)?)?)? else {
+         return None;
+      };
+      if id != user_reg {
+         return None;
+      }
+      // The tag's load from the props sits just above the id's; 2.0.3 keeps
+      // it in a callee-saved register and spills it to the frame later.
+      let tag_at = (at.saturating_sub(NEAR)..at - 1)
+         .rev()
+         .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
+      let (tag, props, _) = load(&steps[tag_at])?;
+      let some = steps[tag_at + 1..]
+         .iter()
+         .take_while(|step| step.writes & 1 << tag == 0)
+         .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
+         .map(|(_, some)| some)?;
+      let tested = steps.iter().any(|step| {
+         step.op
+            == Op::CmpMem {
+               base,
+               offset: some,
+               size: 8,
+               value: 0,
+            }
+      });
+      (props == from && tested)
+         .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
+   })
 }
 
 /// The recipient's `Option<UserId>` in the props the row takes in `x1`: the
@@ -487,8 +1086,11 @@ fn dm_props(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
 /// Whether `reg` is tested as an `Option` tag within 4 steps of `from`, or
 /// of its reload after a spill to the stack while it lives (macOS keeps it in a
 /// callee-saved register and spills it long after, Windows spills it below
-/// `x29`).
+/// `x29`), or through a register copy while one lives (Windows 2.0.100825
+/// keeps it in a callee-saved register and tests a copy 280 steps later).
 fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
+   /// Past the 280 steps Windows 2.0.100825 keeps the copy.
+   const KEPT: usize = 0x200;
    let within = |from: usize, reg: Reg| {
       for step in steps.iter().skip(from).take(4) {
          if matches!(step.native, Native::Arm64(Insn::Tbz { rt, bit: 0, .. } | Insn::Cbz { rt, .. }) if rt == reg)
@@ -505,7 +1107,18 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
       step.writes & 1 << reg == 0
          && !(flow::calls(step) && Isa::Aarch64.caller_saved() & 1 << reg != 0)
    };
-   let frame = |base: Reg| base == 31 || base == 29;
+   // Windows 2.0.3 also spills through `x19`, set to `sp` in the prologue.
+   let sp_copies = steps
+      .iter()
+      .take(NEAR * 2)
+      .filter_map(|step| {
+         match step.op {
+            Op::Offset { reg, base: 31, .. } | Op::Move { dst: reg, src: 31 } => Some(reg),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let frame = |base: Reg| base == 31 || base == 29 || sp_copies.contains(&base);
    let spill = steps.iter().skip(from).take_while(live).find_map(|step| {
       match (store(step), step.op) {
          (Some((value, base, offset)), _) if value == reg && frame(base) => {
@@ -527,6 +1140,31 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
          _ => None,
       }
    });
+   let copied = || {
+      let mut held = 1u32 << reg;
+      for step in steps.iter().skip(from).take(KEPT) {
+         if let Native::Arm64(Insn::Tbz { rt, bit: 0, .. } | Insn::Cbz { rt, .. }) = step.native
+            && held & 1 << rt != 0
+         {
+            return true;
+         }
+         let moved = match step.op {
+            Op::Move { dst, src } if held & 1 << src != 0 => Some(dst),
+            _ => None,
+         };
+         held &= !step.writes;
+         if flow::calls(step) {
+            held &= !Isa::Aarch64.caller_saved();
+         }
+         if let Some(dst) = moved {
+            held |= 1 << dst;
+         }
+         if held == 0 {
+            return false;
+         }
+      }
+      false
+   };
    within(from, reg)
       || spill.is_some_and(|spill| {
          steps.iter().enumerate().skip(from).any(|(at, step)| {
@@ -534,6 +1172,7 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
                if (base, offset) == spill && within(at + 1, loaded))
          })
       })
+      || copied()
 }
 
 /// The call from `from` on whose return slot holds what is at the stack
@@ -674,7 +1313,7 @@ fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
 
 /// Whether x86 functions `first` and `second` run the same instructions up
 /// to their first `ret`. ELF builds keep a copy of `Div::child` per crate.
-fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
+pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
    let body = |start: usize| {
       let func = ix.func(start).ok()?;
       let steps = func.head(0x100);
@@ -695,7 +1334,7 @@ fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
       && body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)
@@ -711,7 +1350,7 @@ pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
 }
 
 /// The register x86 frame slots are addressed from, `rbp` on Win64.
-const fn x86_frame(win64: bool) -> (Reg, Frame) {
+pub(crate) const fn x86_frame(win64: bool) -> (Reg, Frame) {
    if win64 {
       (5, Frame::Reg(Register::RBP))
    } else {
@@ -719,14 +1358,14 @@ const fn x86_frame(win64: bool) -> (Reg, Frame) {
    }
 }
 
-const fn loaded(step: &Step) -> Option<usize> {
+pub(crate) const fn loaded(step: &Step) -> Option<usize> {
    match step.op {
       Op::Addr { target, .. } | Op::Global { target, .. } => Some(target),
       _ => None,
    }
 }
 
-const fn callee(step: &Step) -> Option<usize> {
+pub(crate) const fn callee(step: &Step) -> Option<usize> {
    match step.op {
       Op::Call(target) => Some(target),
       _ => None,
@@ -734,7 +1373,7 @@ const fn callee(step: &Step) -> Option<usize> {
 }
 
 /// `(reg, base, offset)` of an 8-byte load.
-const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Load {
          reg,
@@ -747,7 +1386,7 @@ const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
 }
 
 /// `(value, base, offset)` of an 8-byte register store.
-const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Store {
          value: Value::Reg(value),
@@ -757,4 +1396,30 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
       } => Some((value, base, offset)),
       _ => None,
    }
+}
+
+#[test]
+fn member_hash_uses_the_same_id_in_both_branches() {
+   use crate::index::test_image::{BASE, arm64};
+
+   let read = |words: &[u32]| {
+      arm64(words, |ix| {
+         let code = Code::new(ix, ix.func(BASE).unwrap().steps());
+         hashed_id(ix.isa, &code, code.steps.len())
+      })
+   };
+   // Both paths copy the id at sp+32 to a tuple at sp+24 before hashing
+   // its first word. Only one path hashes the second component.
+   let mut words = [
+      0xF940_13E9, 0xF900_0FE9, 0x9101_03E0, 0xF940_0FE1, 0x9400_000C,
+      0x9101_03E0, 0x9400_000E,
+      0xF940_13E9, 0xF900_0FE9, 0x9101_03E0, 0xF940_0FE1, 0x9400_0005,
+      0xD65F_03C0,
+   ];
+   assert_eq!(read(&words), Some(32));
+   words[7] = 0xF940_17E9; // ldr x9, [sp, #40]
+   assert_eq!(read(&words), None);
+   words[0] = 0xB940_23E9; // ldr w9, [sp, #32]
+   words[7] = words[0];
+   assert_eq!(read(&words), None);
 }

@@ -1,21 +1,41 @@
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::{
-   commands_handler::Outcome,
    messages_handler::Verdict as SendVerdict,
    rewrite_handler::Verdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
    commands::{
+      Argument,
+      Branch,
+      Choice as OptionChoice,
+      ChoiceValue,
       Command,
-      register,
+      CommandOption,
+      CommandShape,
+      Invocation,
+      OptionKind,
+      OptionValue,
+      Outcome,
+      Parameter,
+      ParameterKind,
+      Subcommand,
+      SubcommandGroup,
+      Suggestion,
+      Value as CommandValue,
+      declare,
+      declare_command,
    },
    entities::Message,
    gateway::{
       Filter,
       Payload,
       Subscription,
+   },
+   log::{
+      Level,
+      write,
    },
    messages::{
       SendHook,
@@ -26,6 +46,10 @@ use sunbird::plugin::{
       PatternFlags,
    },
    rewrite::intercept,
+   secrets::{
+      self,
+      SecretError,
+   },
    storage,
    types::{
       Icon,
@@ -33,21 +57,39 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
+      Align,
+      Badge,
       Button,
       ButtonStyle,
+      Checkbox,
       Choice,
+      ColorSwatches,
       Component,
       Decorator,
+      Dialog,
+      DialogSize,
       MessageAction,
       Mounted,
       Node,
       Piece,
+      Progress,
       Rendered,
+      Select,
+      SelectEntry,
+      Slider,
+      SliderMark,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      UiError,
       add_message_action,
       add_profile_section,
       decorate,
       insert_composer,
+      insert_composer_in,
       mount,
+      open_dialog,
       toast,
    },
 };
@@ -91,7 +133,18 @@ enum Hook {
    CopyId,
    Profile,
    Echo,
+   Notes,
+   Secret,
    Send,
+   Dialog,
+   Color,
+   Range,
+   Alerts,
+   Tagged,
+   Size,
+   BadgeColor,
+   Cancel,
+   Done,
 }
 
 /// What the plugin holds. Dropping any of it takes it back down.
@@ -103,12 +156,325 @@ struct Held {
    _copy:     Option<Action>,
    _profile:  Option<Decorator>,
    _echo:     Option<Command>,
+   _notes:    Option<Command>,
+   _secret:   Option<Command>,
    _send:     SendHook,
    typo:      Pattern,
 }
 
+/// The dialog the header button opens, the line naming the pick, and the
+/// bar following the range and the badge the checkbox shows, where this build
+/// has them.
+struct Demo {
+   _dialog: Mounted,
+   picked:  Node,
+   bar:     Option<Node>,
+   /// What the text size slider last moved to.
+   sized:   Option<Node>,
+   /// The checkbox's row and the badge it shows.
+   tagged:  (Node, Option<Node>),
+}
+
 thread_local! {
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static DEMO: RefCell<Option<Demo>> = const { RefCell::new(None) };
+}
+
+const COLORS: [(&str, &str); 3] = [("blurple", "Blurple"), ("green", "Green"), ("red", "Red")];
+const RANGES: [(&str, &str); 3] = [("day", "Day"), ("week", "Week"), ("month", "Month")];
+const ALERTS: [(&str, &str); 3] = [
+   ("all", "All messages"),
+   ("mentions", "Only @mentions"),
+   ("none", "Nothing"),
+];
+
+/// How much of a month `range` covers.
+fn filled(range: &str) -> Progress {
+   let at = RANGES.iter().position(|entry| entry.0 == range).unwrap_or(0);
+   #[expect(clippy::cast_precision_loss, reason = "three ranges")]
+   let value = (at + 1) as f32 / RANGES.len() as f32;
+   Progress {
+      value,
+      label: "Range covered".to_owned(),
+   }
+}
+
+/// Where the badge color picker starts.
+const BLURPLE: u32 = 0x58_65F2;
+
+/// The badge color swatches' presets: green, blue, purple, pink, yellow,
+/// orange and red.
+const PRESETS: [u32; 7] = [
+   0x2E_CC71, 0x34_98DB, 0x9B_59B6, 0xE9_1E63, 0xF1_C40F, 0xE6_7E22, 0xE7_4C3C,
+];
+
+/// Discord's chat text sizes, which its own slider marks.
+const SIZES: [f32; 7] = [12.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0];
+
+/// A text size slider at `px`, marked at each of [`SIZES`].
+fn text_size(px: f32) -> Slider {
+   Slider {
+      min:   SIZES[0],
+      max:   SIZES[SIZES.len() - 1],
+      step:  1.0,
+      value: px,
+      marks: SIZES
+         .iter()
+         .map(|&px| {
+            SliderMark {
+               value: px,
+               label: Some(format!("{px}px")),
+            }
+         })
+         .collect(),
+   }
+}
+
+fn sized(px: &str) -> Component {
+   line(format!("Messages at {px}px"), TextStyle::Muted)
+}
+
+/// `entries` as a pick list, `selected` picked.
+fn pick(entries: &[(&str, &str)], selected: &str) -> Select {
+   Select {
+      entries:  entries
+         .iter()
+         .map(|&(value, label)| {
+            SelectEntry {
+               value: value.to_owned(),
+               label: label.to_owned(),
+            }
+         })
+         .collect(),
+      selected: Some(selected.to_owned()),
+   }
+}
+
+fn line(value: String, style: TextStyle) -> Component {
+   Component::Text(Text {
+      value,
+      style,
+      color: None,
+   })
+}
+
+fn picked(value: &str) -> Component {
+   let label = COLORS
+      .iter()
+      .find(|color| color.0 == value)
+      .map_or(value, |color| color.1);
+   line(format!("Picked {label}"), TextStyle::Muted)
+}
+
+/// A dialog with a select, and Cancel and Done in its footer.
+fn open_demo() -> Result<Demo, UiError> {
+   let stack = |gap| {
+      Stack {
+         gap,
+         align: Align::Stretch,
+         wrap: false,
+      }
+   };
+   let root = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Sm)))?;
+   root.insert(
+      &Node::create(
+         Hook::Dialog.into(),
+         &line("Accent color".to_owned(), TextStyle::Label),
+      )?,
+      None,
+   );
+   let select = Node::create_select(Hook::Color.into(), &pick(&COLORS, COLORS[0].0))?;
+   root.insert(&select, None);
+   let picked = Node::create(Hook::Dialog.into(), &picked(COLORS[0].0))?;
+   root.insert(&picked, None);
+
+   // Discord's own controls, which a build without them refuses.
+   let label = |text: &str| Node::create(Hook::Dialog.into(), &line(text.to_owned(), TextStyle::Label));
+   if let Ok(range) = Node::create_segmented(Hook::Range.into(), &pick(&RANGES, "week")) {
+      root.insert(&label("Range")?, None);
+      root.insert(&range, None);
+   }
+   let bar = Node::create_progress(Hook::Dialog.into(), &filled("week")).ok();
+   if let Some(bar) = &bar {
+      root.insert(bar, None);
+   }
+   let mut sized_at = None;
+   if let Ok(size) = Node::create_slider(Hook::Size.into(), &text_size(16.0)) {
+      root.insert(&label("Text size")?, None);
+      root.insert(&size, None);
+      let at = Node::create(Hook::Dialog.into(), &sized("16"))?;
+      root.insert(&at, None);
+      sized_at = Some(at);
+   }
+   if let Ok(alerts) = Node::create_radio(Hook::Alerts.into(), &pick(&ALERTS, "mentions")) {
+      root.insert(&label("Notifications")?, None);
+      root.insert(&alerts, None);
+   }
+   let row = Node::create(Hook::Dialog.into(), &Component::Row(Stack {
+      gap:   Space::Sm,
+      align: Align::Center,
+      wrap:  false,
+   }))?;
+   if let Ok(tagged) = Node::create_checkbox(Hook::Tagged.into(), &Checkbox {
+      label:   "Tag it as new".to_owned(),
+      checked: true,
+   }) {
+      row.insert(&tagged, None);
+   }
+   let badge = Node::create_badge(Hook::Dialog.into(), &Badge {
+      text:  "NEW".to_owned(),
+      color: Some(BLURPLE),
+   })
+   .ok();
+   if let Some(badge) = &badge {
+      row.insert(badge, None);
+   }
+   root.insert(&row, None);
+   let swatches = ColorSwatches {
+      color:   BLURPLE,
+      default: BLURPLE,
+      presets: PRESETS.to_vec(),
+   };
+   if badge.is_some()
+      && let Ok(color) = Node::create_color_swatches(Hook::BadgeColor.into(), &swatches)
+         .or_else(|_| Node::create_color_picker(Hook::BadgeColor.into(), BLURPLE))
+   {
+      root.insert(&label("Badge color")?, None);
+      root.insert(&color, None);
+   }
+
+   let footer = Node::create(Hook::Dialog.into(), &Component::Row(stack(Space::Sm)))?;
+   for (tag, label, style) in [
+      (Hook::Cancel, "Cancel", ButtonStyle::Secondary),
+      (Hook::Done, "Done", ButtonStyle::Primary),
+   ] {
+      let button = Node::create(tag.into(), &Component::Button(Button {
+         label: label.to_owned(),
+         icon: None,
+         style,
+         active: false,
+         disabled: false,
+      }))?;
+      footer.insert(&button, None);
+   }
+   let dialog = open_dialog(
+      &Dialog {
+         title:    "Example dialog".to_owned(),
+         subtitle: Some("Discord's own controls, from ui.open-dialog".to_owned()),
+         size:     DialogSize::Medium,
+      },
+      &root,
+      Some(&footer),
+   )?;
+   Ok(Demo {
+      _dialog: dialog,
+      picked,
+      bar,
+      sized: sized_at,
+      tagged: (row, badge),
+   })
+}
+
+fn leaf(name: &str, description: &str, options: Vec<CommandOption>) -> Subcommand {
+   Subcommand {
+      name: name.to_owned(),
+      description: description.to_owned(),
+      options,
+   }
+}
+
+fn option(name: &str, kind: OptionKind) -> CommandOption {
+   CommandOption {
+      name: name.to_owned(),
+      description: format!("The {name}"),
+      kind,
+      required: true,
+      ..Default::default()
+   }
+}
+
+/// `/example-notes`, with every kind of option across its subcommands:
+/// `add`, `roll`, and the `about` group's `who` and `file`.
+fn notes() -> CommandShape {
+   let sides = [4, 6, 20].map(|sides| {
+      OptionChoice {
+         name:  format!("d{sides}"),
+         value: ChoiceValue::Integer(sides),
+      }
+   });
+   CommandShape::Subcommands(vec![
+      Branch::Subcommand(leaf("add", "Adds a note", vec![
+         CommandOption {
+            max_length: Some(200),
+            ..option("text", OptionKind::Text)
+         },
+         CommandOption {
+            required: false,
+            autocomplete: true,
+            ..option("color", OptionKind::Text)
+         },
+      ])),
+      Branch::Subcommand(leaf("roll", "Rolls a die", vec![
+         CommandOption {
+            choices: sides.to_vec(),
+            ..option("sides", OptionKind::Integer)
+         },
+         CommandOption {
+            required: false,
+            min_value: Some(1.0),
+            max_value: Some(10.0),
+            ..option("times", OptionKind::Number)
+         },
+      ])),
+      Branch::Group(SubcommandGroup {
+         name:        "about".to_owned(),
+         description: "Reads what you point at".to_owned(),
+         subcommands: vec![
+            leaf("who", "Names a user or a role", vec![
+               option("target", OptionKind::Mentionable),
+               CommandOption {
+                  required: false,
+                  channel_types: vec![0, 5],
+                  ..option("in", OptionKind::Channel)
+               },
+            ]),
+            leaf("file", "Sizes up a file, read locally", vec![option(
+               "file",
+               OptionKind::Attachment,
+            )]),
+         ],
+      }),
+   ])
+}
+
+/// `/example-secret` demonstrates the secret store with disposable values.
+fn secret() -> CommandShape {
+   let name = || option("name", OptionKind::Text);
+   CommandShape::Subcommands(vec![
+      Branch::Subcommand(leaf("get", "Checks whether the secret is stored", vec![name()])),
+      Branch::Subcommand(leaf("set", "Store a disposable test value only", vec![
+         name(),
+         option("value", OptionKind::Text),
+      ])),
+      Branch::Subcommand(leaf("delete", "Forgets a secret", vec![name()])),
+   ])
+}
+
+// Desktop logs command replies. Report only whether a value exists.
+async fn change_secret(invocation: Invocation) -> Result<&'static str, SecretError> {
+   let mut args = invocation.arguments.into_iter().filter_map(|arg| match arg.value {
+      OptionValue::Text(text) => Some(text),
+      _ => None,
+   });
+   let name = args.next().ok_or(SecretError::BadName)?;
+   match invocation.path.first().map(String::as_str) {
+      Some("set") => {
+         let value = args.next().ok_or(SecretError::BadValue)?;
+         secrets::set(name, value).await.map(|()| "kept")
+      },
+      Some("delete") => secrets::delete(name).await.map(|()| "forgotten"),
+      _ => Ok(if secrets::get(name).await?.is_some() { "present" } else { "(nothing)" }),
+   }
 }
 
 fn button(tag: Hook, label: &str, icon: &str) -> Result<(Node, Mounted), String> {
@@ -146,7 +512,8 @@ struct Example;
    settings: Options,
    grants: [rewrite, messages],
    description: "Demo plugin covering settings, UI, gateway rewrites and slash commands",
-   version: "0.2.1",
+   version: "0.3.2",
+   min_sunbird: "2026.12.27.1727",
    author: "amaanq",
    enabled: false,
    unlisted: true,
@@ -178,12 +545,35 @@ impl Plugin for Example {
          })
          .ok(),
          _profile:  add_profile_section(Hook::Profile.into(), "Phoenix", 0).ok(),
-         _echo:     register(
+         _echo:     declare(
             Hook::Echo.into(),
             "echo",
             "Sends its arguments back to you only",
             None,
+            &[Parameter {
+               name:        "text".to_owned(),
+               description: "What to send back".to_owned(),
+               kind:        ParameterKind::Text,
+               required:    false,
+            }],
          )
+         .ok(),
+         _notes:    declare_command(
+            Hook::Notes.into(),
+            "example-notes",
+            "Shows what each kind of option gives a plugin",
+            None,
+            &notes(),
+         )
+         .ok(),
+         _secret:   declare_command(
+            Hook::Secret.into(),
+            "example-secret",
+            "Keeps a value in the system's secret store",
+            None,
+            &secret(),
+         )
+         .inspect_err(|err| write(Level::Warn, &format!("/example-secret: {err:?}")))
          .ok(),
          _send:     hook_send(Hook::Send.into()),
          typo:      Pattern::parse(r"\bteh\b", PatternFlags::GLOBAL)?,
@@ -216,16 +606,74 @@ impl Plugin for Example {
    }
 
    async fn ui_event(tag: Hook, event: Event, place: Place) {
+      match (tag, &event) {
+         (Hook::Color, Event::Input(value)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some(demo) = demo {
+                  let _ = demo.picked.update(&picked(value));
+               }
+            });
+         },
+         (Hook::Tagged, Event::Toggled(on)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some((row, Some(badge))) = demo.as_ref().map(|demo| &demo.tagged) {
+                  if *on {
+                     row.insert(badge, None);
+                  } else {
+                     row.remove(badge);
+                  }
+               }
+            });
+         },
+         (Hook::Range, Event::Input(value)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some(bar) = demo.as_ref().and_then(|demo| demo.bar.as_ref()) {
+                  let _ = bar.update_progress(&filled(value));
+               }
+            });
+         },
+         (Hook::Size, Event::Input(px)) => {
+            DEMO.with_borrow(|demo| {
+               if let Some(at) = demo.as_ref().and_then(|demo| demo.sized.as_ref()) {
+                  let _ = at.update(&sized(px));
+               }
+            });
+         },
+         (Hook::BadgeColor, Event::Input(hex)) => {
+            let color = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok();
+            DEMO.with_borrow(|demo| {
+               if let Some(badge) = demo.as_ref().and_then(|demo| demo.tagged.1.as_ref()) {
+                  let _ = badge.update_badge(&Badge {
+                     text: "NEW".to_owned(),
+                     color,
+                  });
+               }
+            });
+         },
+         (Hook::Cancel | Hook::Done, Event::Press) | (Hook::Dialog, Event::Dismissed) => {
+            DEMO.take();
+         },
+         _ => {},
+      }
       if !matches!(event, Event::Press) {
          return;
       }
       match tag {
          Hook::Header => {
-            let channel = place.channel.map_or_else(String::new, |id| id.to_string());
-            toast(&format!("header button pressed in {channel}"));
+            match open_demo() {
+               Ok(demo) => DEMO.set(Some(demo)),
+               Err(err) => {
+                  let channel = place.channel.map_or_else(String::new, |id| id.to_string());
+                  toast(&format!("no dialog in {channel}: {}", err.name()));
+               },
+            }
          },
          Hook::Shrug => {
-            let _ = insert_composer(r"¯\_(ツ)_/¯");
+            if let Some(channel) = place.channel {
+               let _ = insert_composer_in(channel, r"¯\_(ツ)_/¯");
+            } else {
+               let _ = insert_composer(r"¯\_(ツ)_/¯");
+            }
          },
          _ => {},
       }
@@ -248,8 +696,72 @@ impl Plugin for Example {
       let _ = insert_composer(&format!("message {id} by {author}"));
    }
 
-   async fn command(_tag: Hook, args: String, _place: Place) -> Outcome {
-      Outcome::Reply(if args.is_empty() { "(nothing)".to_owned() } else { args })
+   async fn command_with(_tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
+      let text = arguments.into_iter().find_map(|argument| {
+         match argument.value {
+            CommandValue::Text(text) => Some(text),
+            _ => None,
+         }
+      });
+      Outcome::Reply(text.unwrap_or_else(|| "(nothing)".to_owned()))
+   }
+
+   async fn invoked(tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
+      if let Hook::Secret = tag {
+         // Unlocking the keyring can outlast the command's reply timeout.
+         toast(change_secret(invocation).await.unwrap_or_else(|err| err.name()));
+         return Outcome::None;
+      }
+      let values = invocation
+         .arguments
+         .into_iter()
+         .map(|argument| {
+            let value = match argument.value {
+               OptionValue::Text(text) => text,
+               OptionValue::Integer(number) => number.to_string(),
+               OptionValue::Number(number) => number.to_string(),
+               OptionValue::Boolean(flag) => flag.to_string(),
+               OptionValue::User(id)
+               | OptionValue::Channel(id)
+               | OptionValue::Role(id)
+               | OptionValue::Mentionable(id) => id.to_string(),
+               OptionValue::Attachment(file) => {
+                  format!(
+                     "{} ({}, {} bytes)",
+                     file.filename,
+                     file.content_type,
+                     file.bytes.len()
+                  )
+               },
+            };
+            format!("{} = {value}", argument.name)
+         })
+         .collect::<Vec<_>>();
+      Outcome::Reply(format!(
+         "{}: {}",
+         invocation.path.join(" "),
+         values.join(", ")
+      ))
+   }
+
+   async fn option_suggestions(
+      _tag: Hook,
+      _invocation: Invocation,
+      _option: String,
+      typed: String,
+      _place: Place,
+   ) -> Vec<Suggestion> {
+      let typed = typed.to_lowercase();
+      COLORS
+         .iter()
+         .filter(|color| color.0.starts_with(&typed))
+         .map(|&(value, label)| {
+            Suggestion {
+               label: label.to_owned(),
+               value: value.to_owned(),
+            }
+         })
+         .collect()
    }
 
    fn send(_tag: Hook, text: String, _place: Place) -> SendVerdict {

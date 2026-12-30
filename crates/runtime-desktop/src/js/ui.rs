@@ -7,6 +7,11 @@
 
 use std::{
    cell::RefCell,
+   hash::{
+      DefaultHasher,
+      Hash,
+      Hasher,
+   },
    rc::Rc,
    sync::{
       Arc,
@@ -18,7 +23,27 @@ use std::{
    time::Duration,
 };
 
+pub(super) use phoenix_runtime::js::messages::{
+   intercept_text,
+   send_context,
+};
 use phoenix_runtime::{
+   Align,
+   ButtonStyle,
+   ChoiceSpec,
+   HeldKeys,
+   IconSpec,
+   MenuSide,
+   MenuTarget,
+   PageEvent,
+   PageKind,
+   PageNode,
+   PanelHeight,
+   PanelWidth,
+   ShortcutSpec as Shortcut,
+   Space,
+   TextStyle,
+   arguments::Input,
    discord::RequestAction,
    js::{
       Engine,
@@ -29,15 +54,18 @@ use phoenix_runtime::{
       },
       checked_icon,
       granted,
+      messages::cancel_on_error,
       restart_budget,
    },
-   permissions::url_host,
+   permissions::{
+      Permission,
+      url_host,
+   },
    store::{
       self,
       Cell,
    },
 };
-use phoenix_ui_desktop::Shortcut;
 use rquickjs::{
    Array,
    CatchResultExt,
@@ -56,24 +84,33 @@ use crate::{
    accessories::{
       self,
       RenderedAccessory,
+      Side,
    },
    call_idle::Timer,
    composer,
    context_menu::{
       self,
       ActionMeta,
+      RowPlace,
    },
    counts::Count,
    double_click,
    emoji,
+   folder_icons,
    forward,
+   gpui::BtnSize,
    holds::{
       self,
       Hold,
    },
    icons,
    js::{
+      ControlKind,
       Desktop,
+      HeaderPress,
+      OpenPage,
+      PanelHandlers,
+      SectionHandler,
       commands::{
          self,
          Outcome,
@@ -86,6 +123,8 @@ use crate::{
       ModalSection,
       PageModalSpec,
       Prompt,
+      SectionAlign,
+      SectionFrame,
    },
    notices::{
       self,
@@ -95,6 +134,7 @@ use crate::{
    server_tooltip,
    shortcuts,
    sidebar,
+   slider::Scale,
    spotify::{
       self,
       Tweak,
@@ -119,8 +159,8 @@ pub struct DesktopMember<'js> {
    pub plugin:   String,
    pub priority: i32,
    pub render:   Function<'js>,
-   /// A channel decoration drawn at the end of the row.
-   pub end:      bool,
+   /// Where a channel decoration draws in its row.
+   pub side:     Side,
 }
 
 #[derive(Clone)]
@@ -132,9 +172,15 @@ pub struct DesktopAction<'js> {
    pub danger:   bool,
    pub priority: i32,
    pub visible:  Option<Function<'js>>,
+   /// Asked as the row's submenu opens, for rows whose label depends on what
+   /// the menu is on.
+   pub relabel:  Option<Function<'js>>,
    pub on_press: Function<'js>,
    /// The action whose submenu this one sits in.
    pub parent:   Option<u64>,
+   /// Which context menu the row is in.
+   pub kind:     MenuTarget,
+   pub place:    Option<RowPlace>,
 }
 
 impl DesktopAction<'_> {
@@ -147,7 +193,9 @@ impl DesktopAction<'_> {
          priority:    self.priority,
          has_visible: self.visible.is_some(),
          parent:      self.parent,
+         place:       self.place,
          owner:       context_menu::Owner::Js,
+         kind:        self.kind,
       }
    }
 }
@@ -159,7 +207,31 @@ fn noop_handle<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
    Ok(remove)
 }
 
-fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory> {
+/// Whether a render's icon may draw the image at a `uri`, checked against its
+/// plugin's permissions.
+type MayLoad<'a> = &'a dyn Fn(&str) -> bool;
+
+/// For results drawn where images are not, which keep only their SVGs.
+const NO_IMAGES: MayLoad<'static> = &|_| false;
+
+/// Whether an icon of `plugin` may draw the `http(s)` image at `uri`. GPUI
+/// hands any other string to Discord's asset loader, so those keep the SVG.
+fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
+   let web = ["https://", "http://"].iter().any(|scheme| {
+      uri.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   });
+   web && phoenix_runtime::js::image_allowed(ctx, plugin, uri)
+}
+
+/// What a render returned. Under message `message`, an object with `markup:
+/// true` has its text drawn as Discord markup.
+fn parse_rendered(
+   value: &Value<'_>,
+   priority: i32,
+   may_load: MayLoad<'_>,
+   message: Option<u64>,
+) -> Option<RenderedAccessory> {
    if value.is_null() || value.is_undefined() || value.as_bool() == Some(false) {
       return None;
    }
@@ -173,8 +245,17 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          text,
          color: None,
          tint: None,
+         text_color: None,
          icons: Vec::new(),
-         end: false,
+         side: Side::Start,
+         header: accessories::Header::No,
+         timeout: None,
+         markup: None,
+         edits: Vec::new(),
+         row: None,
+         bare: false,
+         gray: false,
+         owner: None,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -193,25 +274,43 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          .ok()
          .flatten()
          .map(to_argb);
-      let icons = parse_icons(obj);
-      if text.is_empty() && tint.is_none() && icons.is_empty() {
+      let text_color = obj
+         .get::<_, Option<f64>>("textColor")
+         .ok()
+         .flatten()
+         .map(to_argb);
+      let icons = parse_icons(obj, may_load);
+      if text.is_empty() && tint.is_none() && text_color.is_none() && icons.is_empty() {
          return None;
       }
+      let markup = message
+         .filter(|_| obj.get::<_, Option<bool>>("markup").ok().flatten() == Some(true))
+         .and_then(|message| crate::markup::prepare(&text, message));
       return Some(RenderedAccessory {
          priority,
          text,
          color,
          tint,
+         text_color: text_color.map(|rgb| accessories::BodyColor::Mix(rgb, [None; 2])),
          icons,
-         end: false,
+         side: Side::Start,
+         header: accessories::Header::No,
+         timeout: None,
+         markup,
+         edits: Vec::new(),
+         row: None,
+         bare: false,
+         gray: false,
+         owner: None,
       });
    }
    None
 }
 
-/// `icons: [{ svg | frames, frameMs, color }]`, registered for drawing. Empty
-/// where icons cannot be drawn, which leaves the text.
-fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+/// `icons: [{ svg | frames, frameMs, color, uri }]`, registered for drawing,
+/// with each `uri` kept where `may_load` allows it. Empty where icons cannot
+/// be drawn, which leaves the text.
+fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon> {
    /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
    const MAX_FRAMES: usize = 60;
    let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("icons") else {
@@ -247,10 +346,29 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
             .ok()
             .flatten()
             .map_or(100, |ms| ms.clamp(16.0, 10_000.0) as u32);
+         let uri = icon
+            .get::<_, Option<String>>("uri")
+            .ok()
+            .flatten()
+            .filter(|uri| may_load(uri))
+            .map(std::sync::Arc::from);
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=64 px first"
+         )]
+         let radius = icon
+            .get::<_, Option<f64>>("radius")
+            .ok()
+            .flatten()
+            .filter(|radius| radius.is_finite())
+            .map_or(0, |radius| radius.clamp(0.0, 64.0) as u8);
          Some(crate::gpui::Icon {
             frames,
             frame_ms,
             color,
+            uri,
+            radius,
          })
       })
       .collect()
@@ -293,7 +411,7 @@ fn evaluate_accessories_in_ctx<'js>(
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
                      if accessories::is_current(mid, revision)
-                        && let Some(item) = parse_rendered(&resolved, prio)
+                        && let Some(item) = parse_rendered(&resolved, prio, NO_IMAGES, Some(mid))
                      {
                         accessories::add_resolved(mid, item, revision, || {
                            evaluate_sync_only(&ctx, mid)
@@ -306,7 +424,9 @@ fn evaluate_accessories_in_ctx<'js>(
             }
          },
          Ok(val) => {
-            if let Some(rendered) = parse_rendered(&val, acc.priority) {
+            if let Some(rendered) =
+               parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
+            {
                out.push(rendered);
             }
          },
@@ -337,7 +457,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
    for acc in snapshot {
       if let Ok(val) = acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx)
          && !val.is_promise()
-         && let Some(rendered) = parse_rendered(&val, acc.priority)
+         && let Some(rendered) = parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
          && !out.contains(&rendered)
       {
          out.push(rendered);
@@ -390,9 +510,12 @@ fn evaluate_decorations_in_ctx<'js>(
          .catch(ctx)
       {
          Ok(val) => {
-            out.extend(parse_rendered(&val, decoration.priority).map(|rendered| {
+            // Member and message header rows draw only the SVG.
+            let web: MayLoad<'_> = &|uri| web_image(ctx, &decoration.plugin, uri);
+            let may_load = if place == Place::Channels { web } else { NO_IMAGES };
+            out.extend(parse_rendered(&val, decoration.priority, may_load, None).map(|rendered| {
                RenderedAccessory {
-                  end: decoration.end,
+                  side: decoration.side,
                   ..rendered
                }
             }));
@@ -431,9 +554,10 @@ fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crat
             continue;
          },
       };
+      let may_load = &|uri: &str| web_image(ctx, &tooltip.plugin, uri);
       let pieces = val.as_array().map_or_else(
          || {
-            parse_rendered(&val, tooltip.priority)
+            parse_rendered(&val, tooltip.priority, may_load, None)
                .map(|item| item.piece())
                .into_iter()
                .collect::<Vec<_>>()
@@ -442,7 +566,7 @@ fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crat
             list
                .iter::<Value<'_>>()
                .filter_map(Result::ok)
-               .filter_map(|item| parse_rendered(&item, tooltip.priority))
+               .filter_map(|item| parse_rendered(&item, tooltip.priority, may_load, None))
                .map(|item| item.piece())
                .collect::<Vec<_>>()
          },
@@ -481,7 +605,7 @@ fn add_server_tooltip<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
-         end: false,
+         side: Side::Start,
       });
       list.len()
    };
@@ -529,13 +653,17 @@ fn add_decoration<'js>(
 
    let render = options.get::<_, Function<'js>>("render")?;
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
-   let end = match options.get::<_, Option<String>>("side")?.as_deref() {
-      None | Some("start") => false,
-      Some("end") if place == Place::Channels => true,
+   let side = match options.get::<_, Option<String>>("side")?.as_deref() {
+      None | Some("start") => Side::Start,
+      Some("leading") if place == Place::Channels => Side::Leading,
+      Some("end") if place == Place::Channels => Side::End,
       Some(other) => {
          return Err(Exception::throw_type(
             ctx,
-            &format!("{}: side {other:?} is not \"start\" or \"end\"", api_name(place)),
+            &format!(
+               "{}: side {other:?} is not \"start\", \"leading\" or \"end\"",
+               api_name(place)
+            ),
          ));
       },
    };
@@ -551,13 +679,13 @@ fn add_decoration<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
-         end,
+         side,
       });
       list.len()
    };
    decorations.set_active_count(count);
    decorations.clear_cache();
-   accessories::invalidate_discord_windows();
+   place.redraw();
 
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
@@ -565,7 +693,7 @@ fn add_decoration<'js>(
          list.retain(|entry| entry.id != id);
          decorations.set_active_count(list.len());
          decorations.clear_cache();
-         accessories::invalidate_discord_windows();
+         place.redraw();
       }
    })?;
    remove.set(
@@ -576,7 +704,7 @@ fn add_decoration<'js>(
             decorations.set_rendered(uid, items);
          } else {
             decorations.clear_cache();
-            accessories::invalidate_discord_windows();
+            place.redraw();
          }
       })?,
    )?;
@@ -625,7 +753,7 @@ fn add_message_accessory<'js>(
          list.retain(|entry| entry.id != id);
          accessories::set_active_count(list.len());
          accessories::clear_cache();
-         accessories::invalidate_discord_windows();
+         accessories::redraw();
       }
    })?;
    remove.set(
@@ -638,7 +766,7 @@ fn add_message_accessory<'js>(
             }
          } else {
             accessories::clear_cache();
-            accessories::invalidate_discord_windows();
+            accessories::redraw();
          }
       })?,
    )?;
@@ -650,6 +778,21 @@ pub fn cached_author(message_id: u64) -> Option<u64> {
    let json = cached_message_and_me(0, message_id).0?;
    let message = serde_json::from_str::<serde_json::Value>(&json).ok()?;
    message.get("author")?.get("id")?.as_str()?.parse().ok()
+}
+
+fn me_id_in(db: &std::path::Path) -> Option<String> {
+   let raw = store::meta(db, "me").ok().flatten()?;
+   serde_json::from_str::<serde_json::Value>(&raw)
+      .ok()?
+      .get("id")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_owned)
+}
+
+fn me_id() -> Option<String> {
+   let state = phoenix_runtime::state()?;
+   let db = store::database(&state.files_dir()).ok()?;
+   me_id_in(&db)
 }
 
 fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, Option<String>) {
@@ -673,41 +816,9 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    let msg_json = rows
       .ok()
       .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
-   let me_id = store::meta(&db, "me")
-      .ok()
-      .flatten()
-      .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-      .and_then(|val| {
-         val.get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-      });
-   (msg_json, me_id)
+   (msg_json, me_id_in(&db))
 }
 
-/// The channel and author of message `message_id`, and whether the current
-/// user wrote it, from the last menu's message or Phoenix's message cache.
-pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
-   #[derive(serde::Deserialize)]
-   struct Author {
-      id: String,
-   }
-   #[derive(serde::Deserialize)]
-   struct Message {
-      channel_id: String,
-      author:     Author,
-   }
-   let (cached, me) = cached_message_and_me(0, message_id);
-   let json = context_menu::menu_message(message_id)
-      .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))
-      .or(cached)?;
-   let message: Message = serde_json::from_str(&json).ok()?;
-   Some((
-      message.channel_id.parse().ok()?,
-      message.author.id.parse().ok()?,
-      me.as_deref() == Some(message.author.id.as_str()),
-   ))
-}
 fn build_message_context<'js>(
    ctx: &Ctx<'js>,
    message_id: u64,
@@ -749,6 +860,54 @@ fn build_message_context<'js>(
    Ok(arg)
 }
 
+fn check_visible<'js>(
+   ctx: &Ctx<'js>,
+   action_id: u64,
+   api: &str,
+   arg: impl FnOnce(&Ctx<'js>) -> rquickjs::Result<Object<'js>>,
+) -> bool {
+   let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let list = registry.actions.borrow();
+      let entry = list.iter().find(|entry| entry.id == action_id)?;
+      Some((entry.plugin.clone(), entry.visible.clone()?))
+   }) else {
+      return true;
+   };
+   let Ok(arg) = arg(ctx) else {
+      return true;
+   };
+   match visible.call::<_, Value<'_>>((arg,)).catch(ctx) {
+      // Nothing can wait on a promise while Discord draws the menu.
+      Ok(val) if val.is_promise() => true,
+      Ok(val) => val.as_bool().unwrap_or(true),
+      Err(err) => {
+         log::error!("[{plugin}] {api} visible: {err}");
+         false
+      },
+   }
+}
+
+fn invoke_action<'js>(
+   ctx: &Ctx<'js>,
+   action_id: u64,
+   api: &str,
+   arg: impl FnOnce(&Ctx<'js>) -> rquickjs::Result<Object<'js>>,
+) {
+   let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let list = registry.actions.borrow();
+      let entry = list.iter().find(|entry| entry.id == action_id)?;
+      Some((entry.plugin.clone(), entry.on_press.clone()))
+   }) else {
+      return;
+   };
+   let Ok(arg) = arg(ctx) else {
+      return;
+   };
+   if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(ctx) {
+      log::error!("[{plugin}] {api} onPress: {err}");
+   }
+}
+
 /// Evaluates an `addMessageAction`'s synchronous `visible(ctx)` predicate.
 pub fn check_action_visible(
    engine: &Engine,
@@ -757,54 +916,128 @@ pub fn check_action_visible(
    channel_id: u64,
 ) -> bool {
    engine.with(|ctx| {
-      let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.visible.clone()?))
-      }) else {
-         return true;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return true;
-      };
-      match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         Ok(val) if val.is_promise() => true,
-         Ok(val) => val.as_bool().unwrap_or(true),
-         Err(err) => {
-            log::error!("[{plugin}] addMessageAction visible: {err}");
-            false
-         },
-      }
+      check_visible(&ctx, action_id, "addMessageAction", |ctx| {
+         build_message_context(ctx, message_id, channel_id, true)
+      })
    })
 }
 
 /// Invokes a registered `addMessageAction`'s `onPress(ctx)` callback.
 pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, channel_id: u64) {
    engine.with(|ctx| {
-      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.on_press.clone()))
-      }) else {
-         return;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return;
-      };
-      if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         log::error!("[{plugin}] addMessageAction onPress: {err}");
-      }
+      invoke_action(&ctx, action_id, "addMessageAction", |ctx| {
+         build_message_context(ctx, message_id, channel_id, true)
+      });
    });
+}
+
+/// The `ctx` a menu row's callbacks get: the id of the thing the menu is on,
+/// under `id` and under the name its own kind carries, like `userId`.
+fn build_menu_context<'js>(
+   ctx: &Ctx<'js>,
+   target: MenuTarget,
+   id: u64,
+) -> rquickjs::Result<Object<'js>> {
+   let arg = Object::new(ctx.clone())?;
+   let (kind, named) = match target {
+      MenuTarget::User => ("user", "userId"),
+      MenuTarget::Channel => ("channel", "channelId"),
+      MenuTarget::Guild => ("guild", "guildId"),
+      MenuTarget::Folder => ("folder", "folderId"),
+      // The status menu is on yourself.
+      MenuTarget::Status => ("status", "userId"),
+      // Message rows are called with `build_message_context` instead.
+      MenuTarget::Message | MenuTarget::MessageToolbar => ("message", "messageId"),
+   };
+   arg.set("target", kind)?;
+   arg.set("id", id.to_string())?;
+   arg.set(named, id.to_string())?;
+   match me_id() {
+      Some(me) => arg.set("currentUserId", me.as_str())?,
+      None => arg.set("currentUserId", Value::new_null(ctx.clone()))?,
+   }
+   Ok(arg)
+}
+
+/// Evaluates an `addMenuAction`'s synchronous `visible(ctx)` predicate.
+pub fn check_menu_visible(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) -> bool {
+   engine.with(|ctx| {
+      check_visible(&ctx, action_id, "addMenuAction", |ctx| {
+         build_menu_context(ctx, target, id)
+      })
+   })
+}
+
+/// Invokes a registered `addMenuAction`'s `onPress(ctx)` callback.
+pub fn invoke_menu_action(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) {
+   engine.with(|ctx| {
+      invoke_action(&ctx, action_id, "addMenuAction", |ctx| {
+         build_menu_context(ctx, target, id)
+      });
+   });
+}
+
+/// One row of a `relabel` answer: a label on its own, or `{ label, icon,
+/// danger }`.
+fn menu_row(ctx: &Ctx<'_>, plugin: &str, row: &Value<'_>) -> Option<ChoiceSpec> {
+   if let Some(label) = row.as_string() {
+      return Some(ChoiceSpec {
+         label:  label.to_string().ok()?,
+         icon:   None,
+         danger: false,
+      });
+   }
+   let row = row.as_object()?;
+   Some(ChoiceSpec {
+      label:  row.get::<_, String>("label").ok()?,
+      icon:   checked_icon(ctx, plugin, row.get::<_, Option<String>>("icon").ok()?)
+         .ok()?
+         .map(IconSpec::Mana),
+      danger: row.get::<_, Option<bool>>("danger").ok()?.unwrap_or(false),
+   })
+}
+
+/// Asks an `addMenuAction`'s `relabel(ctx)` what its submenu rows should say
+/// for the thing this menu is on. Nothing leaves the registered rows standing.
+pub fn menu_children(
+   engine: &Engine,
+   action_id: u64,
+   target: MenuTarget,
+   id: u64,
+) -> Option<Vec<ChoiceSpec>> {
+   engine.with(|ctx| {
+      let (plugin, relabel) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.actions.borrow();
+         let entry = list.iter().find(|entry| entry.id == action_id)?;
+         Some((entry.plugin.clone(), entry.relabel.clone()?))
+      })?;
+      let arg = build_menu_context(&ctx, target, id).ok()?;
+      match relabel.call::<_, Vec<Value<'_>>>((arg,)).catch(&ctx) {
+         Ok(rows) => rows
+            .iter()
+            .map(|row| menu_row(&ctx, &plugin, row))
+            .collect::<Option<Vec<_>>>(),
+         Err(err) => {
+            log::error!("[{plugin}] addMenuAction relabel: {err}");
+            None
+         },
+      }
+   })
 }
 
 static NEXT_ACTION: AtomicU64 = AtomicU64::new(1);
 
-fn register_action<'js>(ctx: &Ctx<'js>, action: DesktopAction<'js>) -> rquickjs::Result<()> {
+fn register_actions<'js>(
+   ctx: &Ctx<'js>,
+   parent: DesktopAction<'js>,
+   children: Vec<DesktopAction<'js>>,
+) -> rquickjs::Result<()> {
    let registry = ctx
       .userdata::<Desktop<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
    let mut list = registry.actions.borrow_mut();
-   list.push(action);
+   list.push(parent);
+   list.extend(children);
    context_menu::sync_actions(list.iter().map(DesktopAction::meta).collect());
    Ok(())
 }
@@ -817,16 +1050,27 @@ fn remove_action(ctx: &Ctx<'_>, id: u64) {
    }
 }
 
-fn add_message_action<'js>(
+fn add_action<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
+   kind: MenuTarget,
+   api: &str,
 ) -> rquickjs::Result<Function<'js>> {
    let label = options.get::<_, String>("label")?;
    let icon = checked_icon(ctx, plugin, options.get::<_, Option<String>>("icon")?)?;
    let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let visible = options.get::<_, Option<Function<'js>>>("visible")?;
+   let relabel = if kind == MenuTarget::Message {
+      None
+   } else {
+      options.get::<_, Option<Function<'js>>>("relabel")?
+   };
+   let place = options
+      .get::<_, Option<Object<'js>>>("place")?
+      .map(|place| menu_place(ctx, &place))
+      .transpose()?;
    let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
    let on_press = match (
       options.get::<_, Option<Function<'js>>>("onPress")?,
@@ -837,7 +1081,7 @@ fn add_message_action<'js>(
       (None, None) => {
          return Err(Exception::throw_type(
             ctx,
-            "addMessageAction needs onPress or children",
+            &format!("{api} needs onPress or children"),
          ));
       },
    };
@@ -850,40 +1094,105 @@ fn add_message_action<'js>(
       .enumerate()
       .map(|(order, child)| {
          Ok(DesktopAction {
-            id:       NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
-            plugin:   plugin.to_owned(),
-            label:    child.get("label")?,
-            icon:     checked_icon(ctx, plugin, child.get("icon")?)?,
-            danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
+            id: NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
+            plugin: plugin.to_owned(),
+            label: child.get("label")?,
+            icon: checked_icon(ctx, plugin, child.get("icon")?)?,
+            danger: child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
             priority: i32::try_from(order).unwrap_or(i32::MAX),
-            visible:  None,
+            visible: child.get::<_, Option<Function<'js>>>("visible")?,
+            relabel: None,
             on_press: child.get("onPress")?,
-            parent:   Some(id),
+            parent: Some(id),
+            place: None,
+            kind,
          })
       })
       .collect::<rquickjs::Result<Vec<_>>>()?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label,
-      icon,
-      danger,
-      priority,
-      visible,
-      on_press,
-      parent: None,
-   })?;
-   for child in children {
-      register_action(ctx, child)?;
-   }
+   register_actions(
+      ctx,
+      DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label,
+         icon,
+         danger,
+         priority,
+         visible,
+         relabel,
+         on_press,
+         parent: None,
+         place,
+         kind,
+      },
+      children,
+   )?;
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| remove_action(&ctx, id))?;
    remove.set("update", Function::new(ctx.clone(), || {})?)?;
    Ok(remove)
 }
 
+fn add_message_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   add_action(ctx, plugin, options, MenuTarget::Message, "addMessageAction")
+}
+
+/// Which menu a row asked for, as `target` names it.
+fn menu_place(ctx: &Ctx<'_>, place: &Object<'_>) -> rquickjs::Result<RowPlace> {
+   let side = match place.get::<_, String>("side")?.as_str() {
+      "before" => MenuSide::Before,
+      "after" => MenuSide::After,
+      "with" => MenuSide::With,
+      _ => return Err(Exception::throw_type(ctx, "place.side must be before, after or with")),
+   };
+   let row = place.get::<_, String>("row")?;
+   RowPlace::new(side, &row)
+      .ok_or_else(|| Exception::throw_type(ctx, &format!("no menu has a row named {row:?}")))
+}
+
+fn menu_target(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<MenuTarget> {
+   match name {
+      "user" => Ok(MenuTarget::User),
+      "channel" => Ok(MenuTarget::Channel),
+      "guild" => Ok(MenuTarget::Guild),
+      "folder" => Ok(MenuTarget::Folder),
+      "status" => Ok(MenuTarget::Status),
+      _ => {
+         Err(Exception::throw_type(
+            ctx,
+            "addMenuAction target must be user, channel, guild, folder or status",
+         ))
+      },
+   }
+}
+
+/// `addMessageAction`'s shape for the menus about one thing, which name it
+/// in `target` and hand their callbacks that thing's id.
+fn add_menu_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let name = options.get::<_, String>("target")?;
+   let kind = menu_target(ctx, &name)?;
+   if !context_menu::supports(kind) {
+      // The same answer a wasm plugin gets for a menu this build left alone.
+      return Err(Exception::throw_message(
+         ctx,
+         &format!("addMenuAction: the {name} menu is not hooked in this build"),
+      ));
+   }
+   add_action(ctx, plugin, options, kind, "addMenuAction")
+}
+
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
 static NEXT_BTN: AtomicU64 = AtomicU64::new(1);
-
+/// Numbers each header a panel is handed, so a press queued against the row
+/// as it was cannot run the item that took that place since.
+static NEXT_HEADER: AtomicU64 = AtomicU64::new(1);
 /// Runs a page button's callback, with the submitted text for an input.
 fn invoke_page_button(button_id: u64, text: Option<String>) {
    let Some(engine) = phoenix_runtime::engine() else {
@@ -903,38 +1212,330 @@ fn invoke_page_button(button_id: u64, text: Option<String>) {
    });
 }
 
-fn open_page<'js>(
+/// What a section reported, by the place it sits in its page.
+enum Control {
+   /// A track drag and the track it was dragged on: a range's pair, or a
+   /// slider's one value twice, of which its handler hears the first.
+   Track(f32, f32, crate::slider::Shape),
+   Toggled(bool),
+   Typed(String),
+   /// The `value` of the option picked in a select, and the menu it was
+   /// picked from.
+   Picked(String, u64),
+}
+
+impl Control {
+   const fn kind(&self) -> ControlKind {
+      match self {
+         Self::Track(.., shape) => ControlKind::Track(*shape),
+         Self::Toggled(_) => ControlKind::Toggle,
+         Self::Typed(_) => ControlKind::Text,
+         Self::Picked(_, menu) => ControlKind::Pick(*menu),
+      }
+   }
+}
+
+/// Runs the handler of the section at `owner` and `section`.
+fn invoke_page_control(owner: u64, section: usize, control: Control) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let map = registry.page_controls.borrow();
+         let held = map.get(&(owner, section))?;
+         // A redraw can put another section in this place while a report is
+         // queued, so it only reaches a control of the same kind and scale.
+         (held.kind == control.kind())
+            .then(|| (held.plugin.clone(), held.func.clone()))
+      }) else {
+         return;
+      };
+      let called = match control {
+         Control::Track(low, _, shape) if !shape.range => handler.call::<_, Value<'_>>((low,)),
+         Control::Track(low, high, _) => handler.call::<_, Value<'_>>((low, high)),
+         Control::Toggled(on) => handler.call::<_, Value<'_>>((on,)),
+         Control::Typed(text) => handler.call::<_, Value<'_>>((text,)),
+         Control::Picked(value, _) => handler.call::<_, Value<'_>>((value,)),
+      };
+      if let Err(err) = called.catch(&ctx) {
+         log::error!("[{plugin}] page section handler: {err}");
+      }
+   });
+}
+
+/// Holds what a panel's header items press, replacing whatever the panel's
+/// last header left. A header is handed over whole, so nothing piles up.
+fn register_header<'js>(
+   ctx: &Ctx<'js>,
+   owner: u64,
+   plugin: &str,
+   presses: Vec<(usize, Function<'js>)>,
+   header: u64,
+) {
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return;
+   };
+   let mut held = registry.panel_headers.borrow_mut();
+   held.retain(|(pid, _), _| *pid != owner);
+   for (at, func) in presses {
+      held.insert((owner, at), HeaderPress {
+         plugin: plugin.to_owned(),
+         func,
+         header,
+      });
+   }
+}
+
+/// Drops a page's button and control callbacks once the page is gone. The
+/// dismissal runs on a thread of its own, with no `Ctx` to hand in, so it
+/// takes the engine the way a header press does.
+fn forget_page_callbacks(page_id: u64) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| drop_page_callbacks(&ctx, page_id));
+}
+
+/// The same for a caller already inside a plugin's call: the engine is one
+/// lock, held by this thread, so taking it again would hang the call and
+/// every plugin callback behind it.
+fn drop_page_callbacks(ctx: &Ctx<'_>, page_id: u64) {
+   let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+      return;
+   };
+   registry
+      .page_buttons
+      .borrow_mut()
+      .retain(|_, (pid, ..)| *pid != page_id);
+   registry
+      .page_controls
+      .borrow_mut()
+      .retain(|(pid, _), _| *pid != page_id);
+}
+
+/// Runs what the header item at `at` of panel `owner` presses, for the row
+/// `header` numbers. A press is queued for the engine and `setHeader` can
+/// run first, so the row it was pressed on has to be the row drawn now.
+fn invoke_header_press(owner: u64, at: usize, header: u64) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let map = registry.panel_headers.borrow();
+         let press = map.get(&(owner, at))?;
+         (press.header == header).then(|| (press.plugin.clone(), press.func.clone()))
+      }) else {
+         return;
+      };
+      if let Err(err) = handler.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{plugin}] floating panel header: {err}");
+      }
+   });
+}
+
+/// A panel's header items: what the plugin draws beside the collapse and
+/// close controls, as the nodes a page is built from. The handlers come back
+/// by place in the row, for the caller to register once it owns them.
+fn header_items<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
+   items: &Array<'js>,
+   owner: u64,
+   presses: &mut Vec<(usize, Function<'js>)>,
+   header: u64,
+) -> rquickjs::Result<Option<Arc<crate::floating_panels::HeaderExtra>>> {
+   let mut children: Vec<PageNode> = Vec::new();
+   // A slot whose getter throws fails the call, so a header is never cleared
+   // for an item that could not be read. One that is not an object is skipped.
+   for entry in items.iter::<Value<'js>>() {
+      let Some(item) = entry?.into_object() else {
+         continue;
+      };
+      // Its place in the row is its key, so a press names it without an id
+      // of its own and a header handed over again replaces the lot.
+      let at = children.len();
+      let kind = match item
+         .get::<_, Option<String>>("type")?
+         .unwrap_or_default()
+         .as_str()
+      {
+         "badge" => {
+            PageKind::Badge {
+               text:  item.get::<_, Option<String>>("text")?.unwrap_or_default(),
+               color: item.get::<_, Option<u32>>("color")?,
+            }
+         },
+         "button" => {
+            if let Some(func) = item.get::<_, Option<Function<'js>>>("onPress")? {
+               presses.push((at, func));
+            }
+            PageKind::Button {
+               label:    item.get::<_, Option<String>>("label")?.unwrap_or_default(),
+               icon:     checked_icon(ctx, plugin, item.get::<_, Option<String>>("icon")?)?
+                  .map(IconSpec::Mana),
+               style:    if item.get::<_, Option<bool>>("danger")?.unwrap_or(false) {
+                  ButtonStyle::Danger
+               } else if item.get::<_, Option<bool>>("primary")?.unwrap_or(false) {
+                  ButtonStyle::Primary
+               } else {
+                  ButtonStyle::Secondary
+               },
+               active:   false,
+               disabled: item.get::<_, Option<bool>>("disabled")?.unwrap_or(false),
+            }
+         },
+         "text" => {
+            PageKind::Text {
+               text:  item.get::<_, Option<String>>("text")?.unwrap_or_default(),
+               style: if item.get::<_, Option<bool>>("muted")?.unwrap_or(true) {
+                  TextStyle::Muted
+               } else {
+                  // The muted text's size in the text colour, since a label
+                  // is dimmed too.
+                  TextStyle::Body
+               },
+               color: item.get::<_, Option<u32>>("color")?,
+            }
+         },
+         _ => continue,
+      };
+      children.push(PageNode {
+         key: u32::try_from(at).unwrap_or(u32::MAX),
+         kind,
+         children: Vec::new(),
+      });
+   }
+   if children.is_empty() {
+      return Ok(None);
+   }
+   Ok(Some(Arc::new(crate::floating_panels::HeaderExtra {
+      root:     PageNode {
+         // The row itself is pressed by nothing, and no item ever reaches
+         // this key: a header of that many items would not fit a screen.
+         key: u32::MAX,
+         kind: PageKind::Row {
+            gap:   Space::Sm,
+            align: Align::Center,
+            wrap:  false,
+         },
+         children,
+      },
+      on_event: Arc::new(move |event| {
+         if let PageEvent::Pressed(key) = event {
+            invoke_header_press(owner, key as usize, header);
+         }
+      }),
+   })))
+}
+
+/// A track's units as a section wrote them, or None for a scale no track
+/// could draw: a NaN reaching `clamp` panics on the page worker.
+fn read_scale(sec: &Object<'_>) -> rquickjs::Result<Option<Scale>> {
+   Ok(Scale::checked(
+      sec.get::<_, Option<f32>>("min")?.unwrap_or(0.0),
+      sec.get::<_, Option<f32>>("max")?.unwrap_or(100.0),
+      sec.get::<_, Option<f32>>("step")?.unwrap_or(0.0),
+   ))
+}
+
+/// What a section's handler is staged as before it is registered: its place,
+/// its kind and the callback.
+type StagedControl<'js> = (usize, ControlKind, Function<'js>);
+
+/// Registers the callbacks a fresh set of sections carries, dropping the set
+/// `owner` had before so a page that redraws does not pile up handlers. A
+/// section's handler is keyed by its place, which is what lets a drag or a
+/// keystroke keep reporting through the redraws it causes.
+fn register_sections<'js>(
+   ctx: &Ctx<'js>,
+   owner: u64,
+   plugin: &str,
+   buttons: Vec<(u64, Function<'js>)>,
+   controls: Vec<StagedControl<'js>>,
+) {
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return;
+   };
+   let mut map = registry.page_buttons.borrow_mut();
+   map.retain(|_, (pid, ..)| *pid != owner);
+   for (btn_id, func) in buttons {
+      map.insert(btn_id, (owner, plugin.to_owned(), func));
+   }
+   drop(map);
+   let mut held = registry.page_controls.borrow_mut();
+   held.retain(|(pid, _), _| *pid != owner);
+   for (at, kind, func) in controls {
+      held.insert((owner, at), SectionHandler {
+         plugin: plugin.to_owned(),
+         kind,
+         func,
+      });
+   }
+}
+
+/// Parses the `sections` of a page or a floating panel, collecting the
+/// handlers everything in it carries so the caller can register them: a
+/// button's by its own id, everything else's by its place in the page.
+#[expect(clippy::too_many_lines, reason = "one arm per section kind")]
+fn page_sections<'js>(
+   ctx: &Ctx<'js>,
+   // Whose page it is, which says what it may draw an icon from.
+   plugin: &str,
    options: &Object<'js>,
-) -> rquickjs::Result<Object<'js>> {
-   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
-   let title = options
-      .get::<_, Option<String>>("title")?
-      .unwrap_or_else(|| "Sunbird".to_owned());
+   // The page or floating panel the sections belong to, which keys the
+   // handlers of the sections in it.
+   owner: u64,
+   new_buttons: &mut Vec<(u64, Function<'js>)>,
+   new_controls: &mut Vec<StagedControl<'js>>,
+   // Where each section sits and how wide it may grow, filled in step with
+   // the sections so the renderer can read it by index.
+   new_frames: &mut Vec<SectionFrame>,
+) -> rquickjs::Result<Vec<ModalSection>> {
    let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
 
    let mut sections = Vec::new();
-   let mut new_buttons = Vec::new();
    if let Some(arr) = sections_js {
-      for entry in arr.iter::<Object<'js>>() {
-         let Ok(sec) = entry else {
+      // Read as values, so a getter that throws fails the update rather than
+      // reading as a malformed entry and dropping a section.
+      for entry in arr.iter::<Value<'js>>() {
+         let Some(sec) = entry?.into_object() else {
             continue;
          };
          let kind = sec.get::<_, Option<String>>("type")?.unwrap_or_default();
          let sec_title = sec.get::<_, Option<String>>("title")?;
+         let frame = SectionFrame {
+            align:     match sec.get::<_, Option<String>>("align")?.as_deref() {
+               Some("left") => SectionAlign::Left,
+               Some("center") => SectionAlign::Center,
+               Some("right") => SectionAlign::Right,
+               Some("spread") => SectionAlign::Spread,
+               _ => SectionAlign::Stretch,
+            },
+            max_width: sec.get::<_, Option<f32>>("maxWidth")?.filter(|px| size(*px)),
+         };
          match kind.as_str() {
             "buttons" => {
                let mut buttons = Vec::new();
                if let Some(btns) = sec.get::<_, Option<Array<'js>>>("buttons")? {
-                  for item in btns.iter::<Object<'js>>() {
-                     let Ok(btn) = item else {
+                  for item in btns.iter::<Value<'js>>() {
+                     let Some(btn) = item?.into_object() else {
                         continue;
                      };
-                     let Ok(label) = btn.get::<_, String>("label") else {
+                     let Some(label) = btn.get::<_, Value<'js>>("label")?.into_string() else {
                         continue;
                      };
+                     let label = label.to_string()?;
                      let danger = btn.get::<_, Option<bool>>("danger")?.unwrap_or(false);
+                     let primary = btn.get::<_, Option<bool>>("primary")?.unwrap_or(false);
+                     let icon = checked_icon(ctx, plugin, btn.get::<_, Option<String>>("icon")?)?
+                        .map(IconSpec::Mana);
+                     let size = match btn.get::<_, Option<String>>("size")?.as_deref() {
+                        Some("medium") => Some(BtnSize::Medium),
+                        Some("small") => Some(BtnSize::Small),
+                        _ => None,
+                     };
                      let on_press = btn.get::<_, Option<Function<'js>>>("onPress")?;
                      let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
                      if let Some(func) = on_press {
@@ -942,8 +1543,10 @@ fn open_page<'js>(
                      }
                      buttons.push(ModalButton {
                         label,
+                        icon,
+                        size,
                         danger,
-                        primary: false,
+                        primary,
                         on_press: Arc::new(move || invoke_page_button(btn_id, None)),
                      });
                   }
@@ -971,29 +1574,656 @@ fn open_page<'js>(
                   text,
                });
             },
+            "notice" => {
+               sections.push(ModalSection::Notice {
+                  title:  sec_title.unwrap_or_default(),
+                  text:   sec.get::<_, Option<String>>("text")?.unwrap_or_default(),
+                  danger: sec.get::<_, Option<String>>("variant")?.as_deref() == Some("danger"),
+               });
+            },
+            "switch" => {
+               let at = sections.len();
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onToggle")? {
+                  new_controls.push((at, ControlKind::Toggle, func));
+               }
+               sections.push(ModalSection::Switch {
+                  id:          format!("sunbird-page-{owner}-{at}"),
+                  label:       sec_title.unwrap_or_default(),
+                  description: sec.get::<_, Option<String>>("description")?,
+                  checked:     sec.get::<_, Option<bool>>("value")?.unwrap_or(false),
+                  on_toggle:   Arc::new(move |on| {
+                     invoke_page_control(owner, at, Control::Toggled(on));
+                  }),
+               });
+            },
+            "field" => {
+               let at = sections.len();
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onInput")? {
+                  new_controls.push((at, ControlKind::Text, func));
+               }
+               let value = sec.get::<_, Option<String>>("value")?;
+               sections.push(ModalSection::Field {
+                  // Named by `modal::name_sections` once every getter has run.
+                  id:          String::new(),
+                  label:       sec_title.unwrap_or_default(),
+                  description: sec.get::<_, Option<String>>("description")?,
+                  keep_text:   value.is_none(),
+                  initial:     value.unwrap_or_default(),
+                  multiline:   sec.get::<_, Option<bool>>("multiline")?.unwrap_or(false),
+                  on_change:   Arc::new(move |text| {
+                     invoke_page_control(owner, at, Control::Typed(text));
+                  }),
+               });
+            },
+            "select" => {
+               let at = sections.len();
+               let on_change = sec.get::<_, Option<Function<'js>>>("onChange")?;
+               let menu = (owner, u32::try_from(at).unwrap_or(u32::MAX));
+               let picked = sec.get::<_, Option<String>>("value")?;
+               // A getter that throws fails the whole read, so an update never
+               // swaps in a menu missing options.
+               let mut offered = Vec::new();
+               for option in sec
+                  .get::<_, Option<Vec<Value<'js>>>>("options")?
+                  .unwrap_or_default()
+               {
+                  let (label, value) = if let Some(text) = option.as_string() {
+                     let text = text.to_string()?;
+                     (text.clone(), text)
+                  } else if let Some(option) = option.as_object() {
+                     let Some(value) = option.get::<_, Option<String>>("value")? else {
+                        continue;
+                     };
+                     let label = option
+                        .get::<_, Option<String>>("label")?
+                        .unwrap_or_else(|| value.clone());
+                     (label, value)
+                  } else {
+                     continue;
+                  };
+                  offered.push((label, value));
+               }
+               // A pick queued before an update put another select here only
+               // reaches a handler whose menu offers the same values.
+               let offers = {
+                  let mut hasher = DefaultHasher::new();
+                  for (_, value) in &offered {
+                     value.hash(&mut hasher);
+                  }
+                  hasher.finish()
+               };
+               if let Some(func) = on_change {
+                  new_controls.push((at, ControlKind::Pick(offers), func));
+               }
+               // What the picker reads: the chosen option, or the first where
+               // the plugin named none of them.
+               let mut shown = None;
+               let mut options = Vec::new();
+               for (label, value) in offered {
+                  let chosen = picked.as_deref() == Some(value.as_str());
+                  if chosen || shown.is_none() {
+                     shown = Some(label.clone());
+                  }
+                  let press: modal::OnPress = Arc::new(move || {
+                     modal::set_select_open(menu, false);
+                     invoke_page_control(owner, at, Control::Picked(value.clone(), offers));
+                  });
+                  options.push((label, chosen, press));
+               }
+               // Discord's own select shows only an option marked chosen.
+               if !options.iter().any(|(_, chosen, _)| *chosen)
+                  && let Some(first) = options.first_mut()
+               {
+                  first.1 = true;
+               }
+               sections.push(ModalSection::Select {
+                  id: format!("sunbird-page-{owner}-{at}"),
+                  label: sec_title.unwrap_or_default(),
+                  description: sec.get::<_, Option<String>>("description")?,
+                  chosen: shown.unwrap_or_default(),
+                  open: false,
+                  menu: Some(menu),
+                  checks: false,
+                  toggle: Arc::new(move || modal::toggle_select(menu)),
+                  options,
+               });
+            },
+            "slider" | "range" => {
+               let Some(scale) = read_scale(&sec)? else {
+                  // Drawn wrong is worse than not drawn, so a scale no
+                  // track could draw gets no track and no handler.
+                  log::warn!(
+                     "[{plugin}] page track {}: min below max, a finite span and a step that \
+                      divides it",
+                     sections.len()
+                  );
+                  continue;
+               };
+               let range = kind == "range";
+               let values = if range {
+                  (
+                     sec.get::<_, Option<f32>>("low")?.unwrap_or(scale.min),
+                     sec.get::<_, Option<f32>>("high")?.unwrap_or(scale.max),
+                  )
+               } else {
+                  let value = sec.get::<_, Option<f32>>("value")?.unwrap_or(scale.min);
+                  (value, value)
+               };
+               // A low end above the high one fills backwards, and the drag's
+               // own constraint comes too late for the first frame.
+               if !values.0.is_finite() || !values.1.is_finite() || values.0 > values.1 {
+                  log::warn!(
+                     "[{plugin}] page track {}: finite values, low at most high",
+                     sections.len()
+                  );
+                  continue;
+               }
+               let at = sections.len();
+               let shape = scale.shape(range);
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onSlide")? {
+                  new_controls.push((at, ControlKind::Track(shape), func));
+               }
+               sections.push(ModalSection::Track {
+                  title: sec_title,
+                  readout: sec.get::<_, Option<String>>("readout")?,
+                  values,
+                  range,
+                  scale,
+                  on_slide: Arc::new(move |low, high| {
+                     invoke_page_control(owner, at, Control::Track(low, high, shape));
+                  }),
+               });
+            },
             _ => {},
          }
+         // A kind nothing matched added no section, and then nothing of its
+         // frame is kept either.
+         new_frames.resize(sections.len(), frame);
       }
    }
 
+   Ok(sections)
+}
+
+/// The chrome options an object named, each one it left out still open, so a
+/// caller can fill those in from the panel after a plugin's getters have run.
+struct AskedChrome {
+   drag_anywhere: Option<bool>,
+   minimizable:   Option<bool>,
+   closable:      Option<bool>,
+   close_outside: Option<bool>,
+   max_height:    Option<PanelHeight>,
+   width:         Option<PanelWidth>,
+   min_width:     Option<f32>,
+   max_width:     Option<f32>,
+}
+
+impl AskedChrome {
+   /// What the panel draws with: every option this asked for, `was` for the
+   /// rest.
+   fn merge(self, was: crate::floating_panels::Chrome) -> crate::floating_panels::Chrome {
+      crate::floating_panels::Chrome {
+         drag_anywhere: self.drag_anywhere.unwrap_or(was.drag_anywhere),
+         minimizable:   self.minimizable.unwrap_or(was.minimizable),
+         closable:      self.closable.unwrap_or(was.closable),
+         close_outside: self.close_outside.unwrap_or(was.close_outside),
+         max_height:    self.max_height.unwrap_or(was.max_height),
+         width:         self.width.unwrap_or(was.width),
+         min_width:     self.min_width.or(was.min_width),
+         max_width:     self.max_width.or(was.max_width),
+      }
+   }
+}
+
+/// Whether `px` can lay a card out. Anything else reads as not given, as a
+/// corner that is not finite does.
+const fn size(px: f32) -> bool {
+   px.is_finite() && px >= 0.0
+}
+
+/// Reads the chrome options an object names, leaving the rest to
+/// `AskedChrome::merge`.
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "sizes in pixels, which GPUI takes as f32"
+)]
+fn asked_chrome(options: &Object<'_>) -> rquickjs::Result<AskedChrome> {
+   let drag = options.get::<_, Option<String>>("drag")?;
+   // The one string either size takes, so a typo is read as the number it
+   // is not and leaves the panel as it was.
+   let fits = |value: &Value<'_>| -> rquickjs::Result<bool> {
+      match value.as_string() {
+         Some(text) => Ok(text.to_string()? == "fit"),
+         None => Ok(false),
+      }
+   };
+   let width = match options.get::<_, Option<Value<'_>>>("width")? {
+      // "fit" is as wide as its widest row, a number is that many pixels.
+      Some(width) if fits(&width)? => Some(PanelWidth::Fit),
+      Some(width) => width
+         .as_number()
+         .map(|px| px as f32)
+         .filter(|px| size(*px))
+         .map(PanelWidth::Fixed),
+      None => None,
+   };
+   Ok(AskedChrome {
+      drag_anywhere: drag.map(|drag| drag == "panel"),
+      minimizable:   options.get::<_, Option<bool>>("minimizable")?,
+      closable:      options.get::<_, Option<bool>>("closable")?,
+      close_outside: options.get::<_, Option<bool>>("dismissOnOutsidePress")?,
+      max_height:    match options.get::<_, Option<Value<'_>>>("maxHeight")? {
+         // "fit" is as tall as its sections, a number is that many pixels.
+         Some(height) if fits(&height)? => Some(PanelHeight::Fit),
+         Some(height) => height
+            .as_number()
+            .map(|px| px as f32)
+            .filter(|px| size(*px))
+            .map(PanelHeight::Fixed),
+         None => None,
+      },
+      width,
+      min_width:     options.get::<_, Option<f32>>("minWidth")?.filter(|px| size(*px)),
+      max_width:     options.get::<_, Option<f32>>("maxWidth")?.filter(|px| size(*px)),
+   })
+}
+
+/// `phoenix.ui.showFloatingPanel`: a floating panel over Discord's window, drawn from
+/// the same sections as `openPage` and dragged by its header.
+fn open_floating_panel<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Object<'js>> {
+   // One counter with the pages, so a panel and a page of the same plugin
+   // never answer to the same id.
+   let panel_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+   // A promise job of an unloaded plugin can still get here, and nothing
+   // would close its panel, so it and a build that cannot draw one get a
+   // closed panel's handle, before any of the plugin's getters can throw.
+   if granted(ctx, plugin).is_none() || !crate::floating_panels::supported() {
+      return panel_handle(ctx, panel_id, plugin, String::new());
+   }
+   let title = options
+      .get::<_, Option<String>>("title")?
+      .unwrap_or_else(|| "Sunbird".to_owned());
+   // A corner that is not a finite number opens where an absent one does,
+   // since no clamp into the window places it.
+   let at = (
+      options
+         .get::<_, Option<f32>>("x")?
+         .filter(|x| x.is_finite())
+         .unwrap_or(24.0),
+      options
+         .get::<_, Option<f32>>("y")?
+         .filter(|y| y.is_finite())
+         .unwrap_or(80.0),
+   );
+   let minimized = options.get::<_, Option<bool>>("minimized")?.unwrap_or(false);
+   let mut header_presses = Vec::new();
+   let header_rev = NEXT_HEADER.fetch_add(1, Ordering::Relaxed);
+   let look = crate::floating_panels::Look {
+      at,
+      minimized,
+      chrome: asked_chrome(options)?.merge(crate::floating_panels::Chrome::default()),
+      header: match options.get::<_, Option<Array<'js>>>("header")? {
+         Some(items) => {
+            header_items(ctx, plugin, &items, panel_id, &mut header_presses, header_rev)?
+         },
+         None => None,
+      },
+      // A JS panel's `onClose` is kept with its other handlers instead.
+      on_close: None,
+   };
+   let handlers = PanelHandlers {
+      plugin:      plugin.to_owned(),
+      on_close:    options.get::<_, Option<Function<'js>>>("onClose")?,
+      on_move:     options.get::<_, Option<Function<'js>>>("onMove")?,
+      on_minimize: options.get::<_, Option<Function<'js>>>("onMinimize")?,
+   };
+   let mut new_buttons = Vec::new();
+   let mut new_controls = Vec::new();
+   let mut frames = Vec::new();
+   let mut sections = page_sections(
+      ctx,
+      plugin,
+      options,
+      panel_id,
+      &mut new_buttons,
+      &mut new_controls,
+      &mut frames,
+   )?;
+   // A getter above runs the plugin's code, which can have unloaded it.
+   if granted(ctx, plugin).is_none() {
+      return panel_handle(ctx, panel_id, plugin, title);
+   }
+   // Built before anything is published, so a handle that fails to build
+   // (a plugin at its heap limit) leaves no panel the plugin cannot close.
+   let handle = panel_handle(ctx, panel_id, plugin, title.clone())?;
+   // After the last read that could throw: a panel that never opened has no
+   // handle to take its callbacks off again.
+   register_header(ctx, panel_id, plugin, header_presses, header_rev);
+   register_sections(ctx, panel_id, plugin, new_buttons, new_controls);
+   modal::name_sections(panel_id, &mut sections);
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-      let mut map = registry.page_buttons.borrow_mut();
-      for (btn_id, func) in new_buttons {
-         map.insert(btn_id, (page_id, plugin.to_owned(), func));
-      }
+      registry
+         .floating_panels
+         .borrow_mut()
+         .insert(panel_id, handlers);
    }
+   crate::floating_panels::open(
+      panel_id,
+      plugin,
+      PageModalSpec {
+         title,
+         sections,
+         frames,
+      },
+      look,
+   );
+   Ok(handle)
+}
 
-   let modal_id = modal::open_page(PageModalSpec { title, sections });
+/// What a panel handle's `update` does: everything the plugin passes is read
+/// before anything the panel draws is replaced, so a getter that throws or
+/// closes the panel leaves it as it was drawn.
+fn update_panel<'js>(
+   ctx: &Ctx<'js>,
+   panel_id: u64,
+   plugin: &str,
+   opened_with: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<bool> {
+   // Before anything is registered: a refresh of a panel that closed would
+   // leave its handlers behind until its plugin unloads.
+   if !crate::floating_panels::holds(panel_id) {
+      return Ok(false);
+   }
+   // Read here and applied below: what this call named is what it changes,
+   // and what it left out comes from the panel as it stands after the
+   // plugin's own getters, so an update one of them made is not undone.
+   let asked_title = options.get::<_, Option<String>>("title")?;
+   let asked = asked_chrome(options)?;
+   let mut new_buttons = Vec::new();
+   let mut new_controls = Vec::new();
+   let mut frames = Vec::new();
+   let mut sections = page_sections(
+      ctx,
+      plugin,
+      options,
+      panel_id,
+      &mut new_buttons,
+      &mut new_controls,
+      &mut frames,
+   )?;
+   // A getter of the plugin's can close the panel on the way through, and
+   // callbacks registered for a closed panel would stay until it unloads.
+   let Some(was) = crate::floating_panels::chrome(panel_id) else {
+      return Ok(false);
+   };
+   // The title it draws now, not the one it opened with: an update that
+   // leaves the title out keeps whatever the last one set.
+   let title = asked_title
+      .or_else(|| crate::floating_panels::title(panel_id))
+      .unwrap_or_else(|| opened_with.to_owned());
+   register_sections(ctx, panel_id, plugin, new_buttons, new_controls);
+   modal::name_sections(panel_id, &mut sections);
+   crate::floating_panels::set_chrome(panel_id, asked.merge(was));
+   // The boxes the new sections dropped are freed once the panel draws them
+   // and no longer the old ones, which `update` takes away.
+   let kept = modal::kept_fields(&sections);
+   modal::keep_selects(panel_id, &sections);
+   modal::follow_page_fields(&sections);
+   let drawn = crate::floating_panels::update(panel_id, PageModalSpec {
+      title,
+      sections,
+      frames,
+   });
+   modal::keep_page_fields(panel_id, if drawn { &kept } else { &[] });
+   if !drawn {
+      // Closed on the drawing thread since the check above, after its close
+      // cleared what it held. `onClose` stays for that close to report.
+      drop_page_callbacks(ctx, panel_id);
+   }
+   Ok(drawn)
+}
+
+/// What a panel handle's `setHeader` does: the items alone, so feeding a
+/// badge a new number costs the plugin nothing but the row it draws.
+/// Without them, or with an explicit null, the header goes away.
+fn set_panel_header<'js>(
+   ctx: &Ctx<'js>,
+   panel_id: u64,
+   plugin: &str,
+   items: Opt<Value<'js>>,
+) -> rquickjs::Result<bool> {
+   if !crate::floating_panels::holds(panel_id) {
+      return Ok(false);
+   }
+   let mut presses = Vec::new();
+   let header_rev = NEXT_HEADER.fetch_add(1, Ordering::Relaxed);
+   // An `Opt<Array>` would have thrown on a null or an undefined: it skips
+   // the conversion only for an argument that is not there at all.
+   let given = items
+      .0
+      .filter(|items| !items.is_null() && !items.is_undefined());
+   let header = match given {
+      Some(items) => {
+         let Some(items) = items.as_array() else {
+            return Err(Exception::throw_type(
+               ctx,
+               "setHeader takes an array of header items, or nothing to clear it",
+            ));
+         };
+         header_items(ctx, plugin, items, panel_id, &mut presses, header_rev)?
+      },
+      None => None,
+   };
+   // As above: a getter can close the panel while its items are read.
+   if !crate::floating_panels::holds(panel_id) {
+      return Ok(false);
+   }
+   register_header(ctx, panel_id, plugin, presses, header_rev);
+   let drawn = crate::floating_panels::set_header(panel_id, header);
+   if !drawn {
+      // The row never reached a panel that is already closed, so an empty
+      // header takes its presses back off.
+      register_header(ctx, panel_id, plugin, Vec::new(), header_rev);
+   }
+   Ok(drawn)
+}
+
+/// The `FloatingPanelHandle` a plugin holds: everything it can do to the
+/// panel it just opened.
+fn panel_handle<'js>(
+   ctx: &Ctx<'js>,
+   panel_id: u64,
+   plugin: &str,
+   title: String,
+) -> rquickjs::Result<Object<'js>> {
+   let obj = Object::new(ctx.clone())?;
+   obj.set("id", panel_id)?;
+   let owner = plugin.to_owned();
+   let kept = title;
+   obj.set(
+      "update",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         update_panel(&ctx, panel_id, &owner, &kept, &options)
+      })?,
+   )?;
+   let header_owner = plugin.to_owned();
+   obj.set(
+      "setHeader",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, items: Opt<Value<'js>>| {
+         set_panel_header(&ctx, panel_id, &header_owner, items)
+      })?,
+   )?;
+   obj.set(
+      "move",
+      Function::new(ctx.clone(), move |x: f32, y: f32| {
+         crate::floating_panels::move_to(panel_id, (x, y))
+      })?,
+   )?;
+   obj.set(
+      "minimize",
+      Function::new(ctx.clone(), move |on: bool| {
+         crate::floating_panels::set_minimized(panel_id, on)
+      })?,
+   )?;
+   obj.set(
+      "close",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         // A panel the user closed first is forgotten by the `onClose` its
+         // close queued, which needs the handlers still there to run.
+         let closed = crate::floating_panels::close(panel_id);
+         if closed {
+            forget_floating_panel(&ctx, panel_id);
+         }
+         closed
+      })?,
+   )?;
+   Ok(obj)
+}
+
+/// Drops a panel's button callbacks and its handlers, whoever closed it.
+fn forget_floating_panel<'js>(ctx: &Ctx<'js>, panel_id: u64) -> Option<PanelHandlers<'js>> {
+   drop_page_callbacks(ctx, panel_id);
+   let registry = ctx.userdata::<Desktop<'js>>()?;
+   registry
+      .panel_headers
+      .borrow_mut()
+      .retain(|(pid, _), _| *pid != panel_id);
+   // The borrow of the userdata ends with this function, so a callback is
+   // taken out rather than called under it.
+   registry.floating_panels.borrow_mut().remove(&panel_id)
+}
+
+/// Runs a panel's `onClose` after the close cross was pressed.
+pub fn closed_floating_panel(panel_id: u64) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some(handlers) = forget_floating_panel(&ctx, panel_id) else {
+         return;
+      };
+      let Some(on_close) = handlers.on_close else {
+         return;
+      };
+      if let Err(err) = on_close.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{}] showFloatingPanel onClose: {err}", handlers.plugin);
+      }
+   });
+}
+
+/// Runs a panel's `onMove` once a drag of it ends, so a plugin can remember
+/// where its panel was left.
+pub fn moved_floating_panel(panel_id: u64, x: f32, y: f32) {
+   call_panel_handler(panel_id, "onMove", |found| found.on_move.clone(), (x, y));
+}
+
+/// Runs a panel's `onMinimize` after its own control collapsed or reopened
+/// it. A plugin that collapses one itself already knows.
+pub fn minimized_floating_panel(panel_id: u64, minimized: bool) {
+   call_panel_handler(panel_id, "onMinimize", |found| found.on_minimize.clone(), (minimized,));
+}
+
+/// Runs the panel handler `pick` names, which stays registered either way.
+fn call_panel_handler<A>(
+   panel_id: u64,
+   which: &str,
+   pick: impl for<'js> Fn(&PanelHandlers<'js>) -> Option<Function<'js>>,
+   args: A,
+) where
+   A: for<'js> rquickjs::function::IntoArgs<'js>,
+{
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let map = registry.floating_panels.borrow();
+         let found = map.get(&panel_id)?;
+         Some((found.plugin.clone(), pick(found)?))
+      }) else {
+         return;
+      };
+      if let Err(err) = handler.call::<_, Value<'_>>(args).catch(&ctx) {
+         log::error!("[{plugin}] showFloatingPanel {which}: {err}");
+      }
+   });
+}
+
+fn open_page<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Object<'js>> {
+   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+   let title = options
+      .get::<_, Option<String>>("title")?
+      .unwrap_or_else(|| "Sunbird".to_owned());
+   let mut new_buttons = Vec::new();
+   let mut new_controls = Vec::new();
+   let mut frames = Vec::new();
+   let mut sections = page_sections(
+      ctx,
+      plugin,
+      options,
+      page_id,
+      &mut new_buttons,
+      &mut new_controls,
+      &mut frames,
+   )?;
+   // A promise job of an unloaded plugin can still get here, and a getter
+   // above can unload it, so this is checked once they have run.
+   if granted(ctx, plugin).is_none() {
+      let obj = Object::new(ctx.clone())?;
+      obj.set("close", Function::new(ctx.clone(), || {})?)?;
+      return Ok(obj);
+   }
+   register_sections(ctx, page_id, plugin, new_buttons, new_controls);
+   modal::name_sections(page_id, &mut sections);
+
+   // Its text boxes and handlers go however it ends: the user's cross and a
+   // replacing page report here, the handle's `close` does it itself.
+   let dismissed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+      modal::recycle_page_later(Some(page_id), &[]);
+      forget_page_callbacks(page_id);
+   });
+   let modal_id = modal::open_page_freeing(
+      PageModalSpec {
+         title,
+         sections,
+         frames,
+      },
+      dismissed,
+   );
+   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      *registry.open_page.borrow_mut() = Some(OpenPage {
+         plugin: plugin.to_owned(),
+         modal:  modal_id,
+         page:   page_id,
+      });
+   }
    let obj = Object::new(ctx.clone())?;
    obj.set(
       "close",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-         modal::close_page(modal_id);
+         // However the page ended, its handlers go. A page the user dismissed
+         // or another one replaced already dropped them, which this repeats
+         // to no effect.
+         drop_page_callbacks(&ctx, page_id);
          if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
             registry
-               .page_buttons
+               .open_page
                .borrow_mut()
-               .retain(|_, (pid, ..)| *pid != page_id);
+               .take_if(|open| open.modal == modal_id);
+         }
+         // Its text boxes only go back on the free list when this close is
+         // what ended the page, since a page that is still drawn reads them.
+         if modal::close_page(modal_id) {
+            modal::recycle_page_later(Some(page_id), &[]);
          }
       })?,
    )?;
@@ -1052,17 +2282,24 @@ fn add_profile_tab<'js>(
          None => phoenix_ui_desktop::toast("This message has no author to show"),
       }
    })?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label: tab.title.clone(),
-      icon: None,
-      danger: false,
-      priority,
-      visible: None,
-      on_press,
-      parent: None,
-   })?;
+   register_actions(
+      ctx,
+      DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label: tab.title.clone(),
+         icon: None,
+         danger: false,
+         priority,
+         visible: None,
+         relabel: None,
+         on_press,
+         parent: None,
+         place: None,
+         kind: MenuTarget::Message,
+      },
+      Vec::new(),
+   )?;
 
    let closer = Rc::clone(&tab);
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
@@ -1141,6 +2378,7 @@ fn present_tab<'js>(
    let spec = PageModalSpec {
       title: tab.title.clone(),
       sections,
+      frames: Vec::new(),
    };
 
    let previous = tab.shown.borrow().clone();
@@ -1179,6 +2417,8 @@ fn page_button<'js>(
    buttons.push((btn_id, func));
    ModalButton {
       label,
+      icon: None,
+      size: None,
       danger,
       primary: false,
       on_press: Arc::new(move || invoke_page_button(btn_id, None)),
@@ -1302,6 +2542,8 @@ fn profile_sections<'js>(
                title:   None,
                buttons: vec![ModalButton {
                   label,
+                  icon: None,
+                  size: None,
                   danger: false,
                   primary: false,
                   on_press: Arc::new(move || {
@@ -1343,23 +2585,28 @@ fn profile_sections<'js>(
 /// `phoenix.ui.hide`. `dm.call` hides the voice and video buttons together,
 /// since one function builds both.
 fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Function<'js>> {
-   // A promise job of an unloaded plugin can still get here.
-   if granted(ctx, plugin).is_none() {
-      return noop_handle(ctx);
-   }
    match id {
       "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
       "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
-      _ => noop_handle(ctx),
+      _ => {
+         let Some(row) = crate::composer::Row::named(id) else {
+            return noop_handle(ctx);
+         };
+         hold_handle(ctx, plugin, Hold::HiddenRow(row))
+      },
    }
 }
 
 /// A remover for `hold`, or one that does nothing where this build lacks it.
 fn hold_handle<'js>(ctx: &Ctx<'js>, plugin: &str, hold: Hold) -> rquickjs::Result<Function<'js>> {
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return noop_handle(ctx);
+   }
    let Some(id) = holds::take(plugin, hold) else {
       return noop_handle(ctx);
    };
-   Function::new(ctx.clone(), move || holds::release(id))
+   Function::new(ctx.clone(), move || holds::release(id)).inspect_err(|_| holds::release(id))
 }
 
 /// `phoenix.ui.collapseChannels`: the channel sidebar stays collapsed while
@@ -1389,6 +2636,15 @@ fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<
             })?,
          )?;
       }
+   }
+   if crate::discord::rewrites_responses() {
+      let owner = plugin.to_owned();
+      object.set(
+         "freeListenAlong",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            hold_handle(&ctx, &owner, Hold::SpotifyPremium)
+         })?,
+      )?;
    }
    Ok(object)
 }
@@ -1479,9 +2735,23 @@ pub fn press_header_button(engine: &Engine, id: u64) {
    });
 }
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::gpui_shortcuts::ready as picker_shortcuts_ready;
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const fn picker_shortcuts_ready() -> bool {
+   false
+}
+
 /// `phoenix.ui.addComposerButton`: a button ahead of the chat bar's own, or
 /// `phoenix.ui.addAccountButton`, ahead of Mute in the account row, by
 /// `place`. `update` changes its label, tint or icon until it is removed.
+enum ButtonTint {
+   Keep,
+   Clear,
+   Set(u32),
+}
+
 /// Where the account row isn't hooked, and for a plugin no longer loaded, it
 /// returns a handle that does nothing.
 fn add_composer_button<'js>(
@@ -1489,17 +2759,12 @@ fn add_composer_button<'js>(
    plugin: &str,
    options: &Object<'js>,
    place: composer::buttons::Place,
+   picker: Option<composer::buttons::Picker>,
 ) -> rquickjs::Result<Function<'js>> {
    use composer::buttons::{
       self,
       Button,
    };
-
-   enum Tint {
-      Keep,
-      Clear,
-      Set(u32),
-   }
 
    static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
 
@@ -1526,9 +2791,11 @@ fn add_composer_button<'js>(
    drop(registry);
    let state = Rc::new(RefCell::new((label.clone(), tint, icon)));
    buttons::set(place, Button {
+      picker,
       id,
       label,
       tint,
+      background: None,
       icon,
    });
 
@@ -1554,9 +2821,9 @@ fn add_composer_button<'js>(
             let tint = if patch.contains_key("tint")? {
                patch
                   .get::<_, Option<u32>>("tint")?
-                  .map_or(Tint::Clear, Tint::Set)
+                  .map_or(ButtonTint::Clear, ButtonTint::Set)
             } else {
-               Tint::Keep
+               ButtonTint::Keep
             };
             let icon = patch.get::<_, Option<String>>("icon")?;
             // A removed button stays removed, so an update can't draw it back
@@ -1573,27 +2840,28 @@ fn add_composer_button<'js>(
             if !live {
                return Ok(());
             }
-            let button = {
+            buttons::set(place, {
                let mut state = state.borrow_mut();
                if let Some(label) = label {
                   state.0 = label;
                }
                match tint {
-                  Tint::Keep => {},
-                  Tint::Clear => state.1 = None,
-                  Tint::Set(tint) => state.1 = Some(tint),
+                  ButtonTint::Keep => {},
+                  ButtonTint::Clear => state.1 = None,
+                  ButtonTint::Set(tint) => state.1 = Some(tint),
                }
                if let Some(icon) = icon {
                   state.2 = composer_icon(Some(icon));
                }
                Button {
+                  picker,
                   id,
                   label: state.0.clone(),
                   tint: state.1,
+                  background: None,
                   icon: state.2,
                }
-            };
-            buttons::set(place, button);
+            });
             Ok(())
          },
       )?,
@@ -1727,7 +2995,7 @@ fn view_spec(patch: &Object<'_>) -> crate::views::Spec {
       patch
          .get::<_, Value<'_>>(key)
          .ok()
-         .and_then(|value| parse_rendered(&value, 0))
+         .and_then(|value| parse_rendered(&value, 0, NO_IMAGES, None))
          .map_or_default(|rendered| vec![rendered.piece()])
    };
    crate::views::Spec {
@@ -1869,7 +3137,7 @@ pub fn unload_composer_buttons(registry: &Desktop<'_>, plugin: &str) {
 }
 
 /// Runs the `onPress` of composer or account button `id`.
-pub fn press_composer_button(engine: &Engine, id: u64) {
+pub fn press_composer_button(engine: &Engine, id: u64, channel: Option<u64>, side: Option<&str>) {
    engine.with(|ctx| {
       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
          return;
@@ -1884,10 +3152,14 @@ pub fn press_composer_button(engine: &Engine, id: u64) {
       let Some((plugin, press)) = found else {
          return;
       };
-      let Ok(arg) = build_message_context(&ctx, 0, 0, false) else {
+      let Ok(arg) = build_message_context(&ctx, 0, channel.unwrap_or_default(), false) else {
          return;
       };
-      if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+      let result = match side {
+         Some(side) => press.call::<_, Value<'_>>((arg, side)),
+         None => press.call::<_, Value<'_>>((arg,)),
+      };
+      if let Err(err) = result.catch(&ctx) {
          log::error!("[{plugin}] button onPress: {err}");
       }
    });
@@ -1944,7 +3216,7 @@ fn add_server_list_button<'js>(
             if let Some(label) = label
                && held(&ctx)
             {
-               server_list::set(Button { id, label });
+               server_list::set(Button { id, label, ghost: false });
             }
             Ok(())
          },
@@ -1959,7 +3231,7 @@ fn add_server_list_button<'js>(
       .borrow_mut()
       .push((id, plugin.to_owned(), on_press));
    drop(registry);
-   server_list::set(Button { id, label });
+   server_list::set(Button { id, label, ghost: false });
    Ok(remove)
 }
 
@@ -2001,75 +3273,182 @@ pub fn press_server_list_button(engine: &Engine, id: u64) {
    });
 }
 
-/// `phoenix.ui.addShortcut`: `run` for a letter or digit pressed with Ctrl or
-/// Alt while Discord is focused, which Discord then never sees.
+/// `phoenix.ui.setFolderIcon`: a picture in place of a collapsed server
+/// folder's grid of server icons. Where the grid was not hooked, it returns a
+/// handle that does nothing.
+fn set_folder_icon<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   folder: &str,
+   url: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ICON: AtomicU64 = AtomicU64::new(1);
+
+   let folder = folder
+      .parse::<u64>()
+      .map_err(|_| Exception::throw_type(ctx, "setFolderIcon needs a folder id"))?;
+   if !web_image(ctx, plugin, url) {
+      return Err(Exception::throw_type(
+         ctx,
+         "setFolderIcon needs an http(s) picture this plugin may load",
+      ));
+   }
+   let id = NEXT_ICON.fetch_add(1, Ordering::Relaxed);
+   // The handle is whole before the picture shows, so a failure leaves none.
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .folder_icons
+            .borrow_mut()
+            .retain(|&(held, _)| held != id);
+      }
+      folder_icons::remove(id);
+   })?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !folder_icons::set(id, folder, url) {
+      return noop_handle(ctx);
+   }
+   registry
+      .folder_icons
+      .borrow_mut()
+      .push((id, plugin.to_owned()));
+   Ok(remove)
+}
+
+/// Drops the folder pictures `plugin` set.
+pub fn unload_folder_icons(registry: &Desktop<'_>, plugin: &str) {
+   registry
+      .folder_icons
+      .borrow_mut()
+      .retain(|&(id, ref owner)| {
+         let held = owner == plugin;
+         if held {
+            folder_icons::remove(id);
+         }
+         !held
+      });
+}
+
+fn global_access(ctx: &Ctx<'_>, plugin: &str) -> rquickjs::Result<bool> {
+   let Some(permissions) = granted(ctx, plugin) else {
+      return Ok(false);
+   };
+   if !permissions.allows(Permission::GlobalShortcuts) {
+      return Err(Exception::throw_type(
+         ctx,
+         "add global-shortcuts to the plugin's // @permissions line",
+      ));
+   }
+   Ok(true)
+}
+
 fn add_shortcut<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
+   global: bool,
 ) -> rquickjs::Result<Function<'js>> {
-   static NEXT_SHORTCUT: AtomicU64 = AtomicU64::new(1);
-
-   let key = options.get::<_, String>("key")?;
-   let flag = |name: &str| -> rquickjs::Result<bool> {
-      Ok(options.get::<_, Option<bool>>(name)?.unwrap_or(false))
-   };
-   let shortcut = Shortcut {
-      key:   match key.as_bytes() {
-         [key] if key.is_ascii_alphanumeric() => key.to_ascii_uppercase(),
-         _ => {
-            return Err(Exception::throw_type(
-               ctx,
-               &format!("shortcut key {key:?} is not one letter or digit"),
-            ));
-         },
-      },
-      ctrl:  flag("ctrl")?,
-      shift: flag("shift")?,
-      alt:   flag("alt")?,
-   };
-   if !shortcut.ctrl && !shortcut.alt {
-      return Err(Exception::throw_type(
-         ctx,
-         "a shortcut needs ctrl or alt, or it would take typed text",
-      ));
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   if global && (!cfg!(windows) || !global_access(ctx, plugin)?) {
+      return noop_handle(ctx);
    }
-   let run = options.get::<_, Function<'js>>("run")?;
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return noop_handle(ctx);
    };
-   let id = NEXT_SHORTCUT.fetch_add(1, Ordering::Relaxed);
+   let key = options.get::<_, String>("key")?;
+   let flag = |name: &str| {
+      options
+         .get::<_, Option<bool>>(name)
+         .map(Option::unwrap_or_default)
+   };
+   let shortcut = Shortcut {
+      key: if global {
+         key.to_lowercase().into()
+      } else {
+         shortcuts::key_name(&key).ok_or_else(|| Exception::throw_type(ctx, "unavailable shortcut key"))?
+      },
+      ctrl: flag("ctrl")?,
+      shift: flag("shift")?,
+      alt:   flag("alt")?,
+   };
+   let run = options.get::<_, Function<'js>>("run")?;
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         release_shortcuts(&registry, |held, _| held == id);
+      }
+   })?;
+   let focused = if global {
+      #[cfg(windows)]
+      shortcuts::global::hold(shortcuts::global::Holder::Js(id), shortcut).map_err(|err| {
+         match err {
+            shortcuts::global::Refused::UnknownKey => {
+               Exception::throw_type(ctx, "unknown global shortcut key")
+            },
+            shortcuts::global::Refused::Unhooked => {
+               Exception::throw_message(ctx, "Windows refused global shortcuts")
+            },
+         }
+      })?;
+      None
+   } else {
+      if !shortcut.ctrl && !shortcut.alt {
+         return Err(Exception::throw_type(
+            ctx,
+            "a shortcut needs ctrl or alt, or it would take typed text",
+         ));
+      }
+      shortcuts::hold(&shortcut);
+      Some(shortcut)
+   };
    registry
       .shortcuts
       .borrow_mut()
-      .push((id, plugin.to_owned(), shortcut, run));
-   shortcuts::hold(shortcut);
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut held = registry.shortcuts.borrow_mut();
-      let before = held.len();
-      held.retain(|(existing, ..)| *existing != id);
-      if held.len() != before {
-         shortcuts::release(shortcut);
-      }
-   })
+      .push((id, plugin.to_owned(), focused, run));
+   Ok(remove)
 }
 
-/// Runs the `phoenix.ui.addShortcut` handlers for `shortcut`.
-pub fn run_shortcut(engine: &Engine, shortcut: Shortcut) {
+fn release_shortcuts(registry: &Desktop<'_>, remove: impl Fn(u64, &str) -> bool) {
+   registry
+      .shortcuts
+      .borrow_mut()
+      .retain(|(id, owner, key, _)| {
+         if !remove(*id, owner) {
+            return true;
+         }
+         if let Some(key) = key {
+            shortcuts::release(key);
+         } else {
+            #[cfg(windows)]
+            shortcuts::global::release(shortcuts::global::Holder::Js(*id));
+         }
+         false
+      });
+}
+
+pub fn unload_shortcuts(registry: &Desktop<'_>, plugin: &str) {
+   #[cfg(windows)]
+   shortcuts::global::cancel(plugin);
+   release_shortcuts(registry, |_, owner| owner == plugin);
+}
+
+pub fn run_shortcut(engine: &Engine, shortcut: &Shortcut) {
+   run_shortcuts(engine, |_, key| key == Some(shortcut));
+}
+
+#[cfg(windows)]
+pub fn run_global_shortcut(engine: &Engine, id: u64) {
+   run_shortcuts(engine, |held, _| held == id);
+}
+
+fn run_shortcuts(engine: &Engine, matches: impl Fn(u64, Option<&Shortcut>) -> bool) {
    engine.with(|ctx| {
-      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
-         return;
-      };
-      let handlers = registry
-         .shortcuts
-         .borrow()
-         .iter()
-         .filter(|(_, _, key, _)| *key == shortcut)
-         .map(|(_, plugin, _, run)| (plugin.clone(), run.clone()))
-         .collect::<Vec<_>>();
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else { return };
+      let handlers = registry.shortcuts.borrow().iter()
+         .filter(|(id, _, key, _)| matches(*id, key.as_ref()))
+         .map(|(_, plugin, _, run)| (plugin.clone(), run.clone())).collect::<Vec<_>>();
       drop(registry);
       for (plugin, run) in handlers {
          if let Err(err) = run.call::<_, Value<'_>>(()).catch(&ctx) {
@@ -2079,7 +3458,45 @@ pub fn run_shortcut(engine: &Engine, shortcut: Shortcut) {
    });
 }
 
-/// `phoenix.ui.onEvent`. Desktop sends `rowDoubleTap`, on message rows.
+/// Arm on the engine thread so unload can cancel before the worker starts.
+fn record_shortcut<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   #[cfg(windows)]
+   if global_access(ctx, plugin)? {
+      let armed = shortcuts::global::arm(plugin, Duration::from_secs(30)).map_err(|refused| {
+         match refused {
+            shortcuts::global::Unarmed::PageClosed => {
+               Exception::throw_message(
+                  ctx,
+                  "recordShortcut requires a button press on this plugin's visible settings page",
+               )
+            },
+            shortcuts::global::Unarmed::Unhooked => {
+               Exception::throw_message(ctx, "Windows refused the keyboard hook recording needs")
+            },
+         }
+      })?;
+      return in_background(ctx, plugin, move || {
+         Settlement::Json(Ok(armed.wait().map(|shortcut| {
+            serde_json::json!({
+               "key": &*shortcut.key,
+               "ctrl": shortcut.ctrl,
+               "shift": shortcut.shift,
+               "alt": shortcut.alt,
+            })
+            .to_string()
+         })))
+      });
+   }
+   #[cfg(not(windows))]
+   let _ = plugin;
+   // Nothing waits for a key, so it settles now, with no thread.
+   let (promise, resolve, _) = ctx.promise()?;
+   resolve.call::<_, ()>((rquickjs::Null,))?;
+   Ok(promise)
+}
+
+/// `phoenix.ui.onEvent`. Desktop sends `rowClick` and `rowDoubleTap`, on
+/// message rows.
 fn on_event<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -2091,26 +3508,97 @@ fn on_event<'js>(
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return noop_handle(ctx);
    };
-   if event != "rowDoubleTap" {
-      return noop_handle(ctx);
-   }
+   let single = match event {
+      "rowClick" => true,
+      "rowDoubleTap" => false,
+      _ => return noop_handle(ctx),
+   };
    let id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
-   let mut taps = registry.double_taps.borrow_mut();
-   taps.push((id, plugin.to_owned(), handler));
-   double_click::set_active(true);
-   drop(taps);
+   row_handlers(&registry, single)
+      .borrow_mut()
+      .push((id, plugin.to_owned(), handler));
+   refresh_row_clicks(&registry);
+   drop(registry);
    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-         let mut taps = registry.double_taps.borrow_mut();
-         taps.retain(|(held, ..)| *held != id);
-         double_click::set_active(!taps.is_empty());
+         row_handlers(&registry, single)
+            .borrow_mut()
+            .retain(|(held, ..)| *held != id);
+         refresh_row_clicks(&registry);
       }
+   })
+}
+
+const fn row_handlers<'a, 'js>(
+   registry: &'a Desktop<'js>,
+   single: bool,
+) -> &'a RefCell<Vec<(u64, String, Function<'js>)>> {
+   if single {
+      &registry.row_clicks
+   } else {
+      &registry.double_taps
+   }
+}
+
+/// Listens on message rows while any `rowClick` or `rowDoubleTap` handler is
+/// registered.
+pub fn refresh_row_clicks(registry: &Desktop<'_>) {
+   double_click::set_active(
+      !registry.double_taps.borrow().is_empty(),
+      !registry.row_clicks.borrow().is_empty(),
+   );
+}
+
+/// The event for a click on `message_id`, with the `held` keys where the OS
+/// tells them.
+fn row_event<'js>(
+   ctx: &Ctx<'js>,
+   message_id: u64,
+   held: Option<HeldKeys>,
+) -> rquickjs::Result<Object<'js>> {
+   let ev = build_message_context(ctx, message_id, 0, true)?;
+   if let Some(held) = held {
+      let keys = Object::new(ctx.clone())?;
+      keys.set("backspace", held.backspace)?;
+      keys.set("shift", held.shift)?;
+      keys.set("ctrl", held.ctrl)?;
+      keys.set("alt", held.alt)?;
+      ev.set("held", keys)?;
+   }
+   Ok(ev)
+}
+
+/// Runs the `rowClick` handlers for a click on `message_id`. Whether one
+/// returned `true`, taking the click from Discord.
+pub fn row_click(engine: &Engine, message_id: u64, held: Option<HeldKeys>) -> bool {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return false;
+      };
+      let handlers = registry
+         .row_clicks
+         .borrow()
+         .iter()
+         .map(|(_, plugin, handler)| (plugin.clone(), handler.clone()))
+         .collect::<Vec<_>>();
+      drop(registry);
+      let mut taken = false;
+      for (plugin, handler) in handlers {
+         let Ok(ev) = row_event(&ctx, message_id, held) else {
+            return taken;
+         };
+         match handler.call::<_, Value<'_>>((ev,)).catch(&ctx) {
+            Ok(result) => taken |= result.as_bool() == Some(true),
+            Err(err) => log::error!("[{plugin}] onEvent rowClick: {err}"),
+         }
+      }
+      taken
    })
 }
 
 /// Runs the `rowDoubleTap` handlers for a double click on `message_id`, and
 /// returns the message menu item one pressed with `ev.press`.
-pub fn double_tap(engine: &Engine, message_id: u64) -> Option<String> {
+pub fn double_tap(engine: &Engine, message_id: u64, held: Option<HeldKeys>) -> Option<String> {
    engine.with(|ctx| {
       let handlers = ctx
          .userdata::<Desktop<'_>>()?
@@ -2121,7 +3609,7 @@ pub fn double_tap(engine: &Engine, message_id: u64) -> Option<String> {
          .collect::<Vec<_>>();
       let pressed = Rc::new(RefCell::new(None::<String>));
       for (plugin, handler) in handlers {
-         let ev = build_message_context(&ctx, message_id, 0, true).ok()?;
+         let ev = row_event(&ctx, message_id, held).ok()?;
          let into = Rc::clone(&pressed);
          let press = Function::new(ctx.clone(), move |action: String| {
             let item = action.strip_prefix("message.actions.").unwrap_or(&action);
@@ -2199,6 +3687,7 @@ fn notify<'js>(
       duration,
       pressable: on_press.is_some(),
       picture,
+      actions: Vec::new(),
    }) else {
       phoenix_ui_desktop::notify(&title, body.as_deref());
       return noop_handle(ctx);
@@ -2250,7 +3739,9 @@ pub fn desktop_patch_api<'js>(
       "onSend",
       Function::new(
          ctx.clone(),
-         move |ctx: Ctx<'js>, function: Function<'js>| on_send(&ctx, &name, function),
+         move |ctx: Ctx<'js>, function: Function<'js>, options: Opt<Value<'js>>| {
+            on_send(&ctx, &name, function, cancel_on_error(&options)?)
+         },
       )?,
    )?;
    let name = plugin.to_owned();
@@ -2290,6 +3781,18 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
    ui.set(
+      "windowSize",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+         let Some((width, height)) = crate::floating_panels::plugin_window_size() else {
+            return Ok(Value::new_null(ctx));
+         };
+         let size = Object::new(ctx)?;
+         size.set("width", width)?;
+         size.set("height", height)?;
+         Ok::<_, rquickjs::Error>(size.into_value())
+      })?,
+   )?;
+   ui.set(
       "copy",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| {
          phoenix_ui_desktop::copy(&text)
@@ -2311,6 +3814,12 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          }
          phoenix_ui_desktop::open_url(&url)
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+      })?,
+   )?;
+   ui.set(
+      "discordText",
+      Function::new(ctx.clone(), |key: String, english: String| {
+         crate::discord_text::texts(&[(key, english)]).pop()
       })?,
    )?;
    let notify_owner = plugin.to_owned();
@@ -2357,13 +3866,14 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    )?;
 
    for (name, hold) in [
+      ("plainFolderIcons", Hold::PlainFolders),
       ("unlockAvatarViewer", Hold::AvatarViewer),
       ("unlockStreamQuality", Hold::StreamQuality),
    ] {
       let owner = plugin.to_owned();
       ui.set(
          name,
-         Function::new(ctx.clone(), move |ctx: Ctx<'js>| hold_handle(&ctx, &owner, hold))?,
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| hold_handle(&ctx, &owner, hold.clone()))?,
       )?;
    }
 
@@ -2399,6 +3909,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          add_server_list_button(&ctx, &rail_owner, &options)
       })?,
    )?;
+   let folder_owner = plugin.to_owned();
+   ui.set(
+      "setFolderIcon",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, folder: String, url: String| {
+            set_folder_icon(&ctx, &folder_owner, &folder, &url)
+         },
+      )?,
+   )?;
 
    let action_owner = plugin.to_owned();
    ui.set(
@@ -2408,11 +3928,29 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   if context_menu::supports_target_menus() {
+      let menu_owner = plugin.to_owned();
+      ui.set(
+         "addMenuAction",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_menu_action(&ctx, &menu_owner, &options)
+         })?,
+      )?;
+   }
+
    let page_owner = plugin.to_owned();
    ui.set(
       "openPage",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          open_page(&ctx, &page_owner, &options)
+      })?,
+   )?;
+
+   let panel_owner = plugin.to_owned();
+   ui.set(
+      "showFloatingPanel",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         open_floating_panel(&ctx, &panel_owner, &options)
       })?,
    )?;
 
@@ -2449,11 +3987,20 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          })?,
       )?;
    }
-   let shortcut_owner = plugin.to_owned();
+   for (name, global) in [("addShortcut", false), ("addGlobalShortcut", true)] {
+      let owner = plugin.to_owned();
+      ui.set(
+         name,
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_shortcut(&ctx, &owner, &options, global)
+         })?,
+      )?;
+   }
+   let record_owner = plugin.to_owned();
    ui.set(
-      "addShortcut",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
-         add_shortcut(&ctx, &shortcut_owner, &options)
+      "recordShortcut",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         record_shortcut(&ctx, &record_owner)
       })?,
    )?;
    let event_owner = plugin.to_owned();
@@ -2485,9 +4032,30 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             &composer_owner,
             &options,
             composer::buttons::Place::Composer,
+            None,
          )
       })?,
    )?;
+   if cfg!(all(windows, x86_desktop))
+      && composer::buttons::hooked()
+      && composer::buttons::ids_hooked()
+      && picker_shortcuts_ready()
+   {
+      let owner = plugin.to_owned();
+      ui.set(
+         "addComposerPickerButton",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            use composer::buttons::{
+               Picker,
+               Place,
+            };
+            let name = options.get::<_, String>("picker")?;
+            let picker = Picker::named(&name)
+               .ok_or_else(|| Exception::throw_type(&ctx, "unknown composer picker"))?;
+            add_composer_button(&ctx, &owner, &options, Place::Composer, Some(picker))
+         })?,
+      )?;
+   }
    let account_owner = plugin.to_owned();
    ui.set(
       "addAccountButton",
@@ -2497,6 +4065,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             &account_owner,
             &options,
             composer::buttons::Place::Account,
+            None,
          )
       })?,
    )?;
@@ -2625,17 +4194,27 @@ fn parse_choice_options<'js>(options: &Object<'js>) -> rquickjs::Result<Vec<moda
 }
 
 /// Runs a plugin command the message types out, then the
-/// `phoenix.messages.onSend` hooks, against the JSON payload of an outgoing
-/// `POST /channels/<channel_id>/messages` request on desktop.
-pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> RequestAction {
-   engine.with(|ctx| {
-      let hooked = ctx
-         .userdata::<Registry<'_>>()
-         .is_some_and(|registry| !registry.interceptors.borrow().is_empty());
-      let commanded = ctx
-         .userdata::<Desktop<'_>>()
-         .is_some_and(|registry| !registry.commands.borrow().is_empty());
-      if !hooked && !commanded && !phoenix_runtime::wasm_intercepts_sends() {
+/// `phoenix.messages.onSend` hooks and slash commands, against the JSON payload
+/// of an outgoing `POST /channels/<channel_id>/messages` request on desktop.
+pub fn intercept_send_body(
+   engine: Option<&Engine>,
+   channel_id: &str,
+   body: &[u8],
+) -> RequestAction {
+   let run_body = |ctx: Option<&Ctx<'_>>| {
+      let hooked = ctx.is_some_and(|ctx| {
+         ctx.userdata::<Registry<'_>>()
+            .is_some_and(|registry| !registry.interceptors.borrow().is_empty())
+      });
+      let commanded = ctx.is_some_and(|ctx| {
+         ctx.userdata::<Desktop<'_>>()
+            .is_some_and(|registry| !registry.commands.borrow().is_empty())
+      });
+      if !hooked
+         && !commanded
+         && !phoenix_runtime::wasm_intercepts_sends()
+         && !phoenix_runtime::wasm::commands::has_commands()
+      {
          return RequestAction::Pass;
       }
       let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -2649,7 +4228,7 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          return RequestAction::Pass;
       };
       let typed = match commands::typed(&original) {
-         Some((name, args)) => commands::run(&ctx, name, args, channel_id),
+         Some((name, args)) => commands::run_any(ctx, name, Input::Typed(args), channel_id),
          None => Outcome::Unknown,
       };
       let value = match typed {
@@ -2657,8 +4236,11 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          Outcome::Nothing => return RequestAction::Drop,
          Outcome::Send(text) => text,
       };
-      let Some(value) = intercept_text(&ctx, channel_id, value)
-         .and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
+      let value = match ctx {
+         Some(ctx) => intercept_text(ctx, channel_id, value),
+         None => Some(value),
+      };
+      let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
       else {
          return RequestAction::Drop;
       };
@@ -2669,50 +4251,8 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          obj.insert("content".to_owned(), serde_json::Value::String(value));
       }
       serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
-   })
-}
-
-/// The context `onSend` hooks and commands get for a message to `channel_id`.
-pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<Object<'js>> {
-   let argument = Object::new(ctx.clone())?;
-   argument.set("channelId", channel_id)?;
-   argument.set("currentUserId", Value::new_null(ctx.clone()))?;
-   argument.set("reply", Function::new(ctx.clone(), String::new)?)?;
-   Ok(argument)
-}
-
-/// `text` after every `phoenix.messages.onSend` hook, or `None` when one
-/// cancels the send.
-pub fn intercept_text(ctx: &Ctx<'_>, channel_id: &str, text: String) -> Option<String> {
-   let interceptors = ctx.userdata::<Registry<'_>>().map_or_default(|registry| {
-      registry
-         .interceptors
-         .borrow()
-         .iter()
-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
-         .collect::<Vec<_>>()
-   });
-   if interceptors.is_empty() {
-      return Some(text);
-   }
-   let argument = send_context(ctx, channel_id).ok()?;
-   let mut value = text;
-   for (plugin, function) in interceptors {
-      restart_budget(ctx);
-      match function
-         .call::<_, Value<'_>>((value.clone(), argument.clone()))
-         .catch(ctx)
-      {
-         Ok(result) if result.as_bool() == Some(false) => return None,
-         Ok(result) => {
-            if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
-               value = text;
-            }
-         },
-         Err(err) => log::error!("[{plugin}] onSend: {err}"),
-      }
-   }
-   Some(value)
+   };
+   engine.map_or_else(|| run_body(None), |engine| engine.with(|ctx| run_body(Some(&ctx))))
 }
 
 /// Counts the handler toward the emoji unlock. Desktop has no picker presses
@@ -2832,6 +4372,7 @@ pub fn on_send<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    function: Function<'js>,
+   required: bool,
 ) -> rquickjs::Result<Function<'js>> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2842,7 +4383,7 @@ pub fn on_send<'js>(
    registry
       .interceptors
       .borrow_mut()
-      .push((id, plugin.to_owned(), function));
+      .push((id, plugin.to_owned(), function, required));
    drop(registry);
    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Registry<'js>>() {

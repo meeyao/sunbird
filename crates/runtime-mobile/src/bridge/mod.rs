@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "ios")] pub mod ios;
 #[cfg(target_os = "android")] pub mod jni;
+#[cfg(target_os = "android")] pub mod youtube;
 use std::{
    panic::{
       AssertUnwindSafe,
@@ -31,6 +32,13 @@ use std::{
 
 #[cfg(target_os = "ios")] use ios as backend;
 #[cfg(target_os = "android")] use jni as backend;
+use phoenix_ui_mobile::{
+   DecodeError,
+   Op,
+   decode,
+   encode,
+   scale_radii,
+};
 
 use crate::discord;
 
@@ -39,6 +47,17 @@ pub enum Action {
    Pass,
    Drop,
    Replace(Vec<u8>),
+}
+
+/// Logs why a batch passes unread, and which Discord sent it: a new op shows
+/// up here first.
+pub fn undecodable(part: &str, err: &DecodeError) {
+   #[cfg(target_os = "android")]
+   if let Some(discord) = crate::discord_update::running() {
+      log::warn!("{part}: undecodable batch from Discord {discord}: {err}");
+      return;
+   }
+   log::warn!("{part}: undecodable batch: {err}");
 }
 
 /// Receives every UI-op batch Rust sends and every view event the host
@@ -134,20 +153,38 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
    HAPTICS_DISABLED.store(!locks.is_empty(), Ordering::Release);
 }
 
-/// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
-/// which only Discord's requests and theme need.
+/// Read the full frame only for a host call we handle.
 fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    if phoenix_runtime::remote::enabled()
       && let Some((module, method)) = phoenix_wire::HostCall::target(head)
    {
       phoenix_runtime::remote::record(&crate::debug::Trace::HostCall { module, method });
    }
-   if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
-      return Action::Drop;
+   if crate::host::is_module(head, crate::host::Module::Haptics) {
+      crate::settings::observe_haptic(head, frame);
+      return if haptics_disabled() {
+         Action::Drop
+      } else {
+         Action::Pass
+      };
    }
    if crate::settings::theme::wants(head) {
-      crate::settings::theme::set_theme(&frame());
-      return Action::Pass;
+      let frame = frame();
+      return match crate::themes::set_theme(&frame) {
+         Action::Drop => Action::Drop,
+         Action::Pass => {
+            crate::settings::theme::set_theme(&frame);
+            Action::Pass
+         },
+         Action::Replace(rewritten) => {
+            crate::settings::theme::set_theme(&rewritten);
+            Action::Replace(rewritten)
+         },
+      };
+   }
+   #[cfg(target_os = "android")]
+   if youtube::wants(head) {
+      return youtube::filter(&frame()).map_or(Action::Pass, Action::Replace);
    }
    if discord::wants(head) {
       discord::intercept_call(&frame())
@@ -159,16 +196,41 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
 /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 /// until the host has taken it.
 fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
+   crate::themes::rendered();
    let guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-   if !watching() {
-      return (Action::Pass, guard);
+   let action = if watching() {
+      consult(batch, |sink, batch| sink.ops(batch))
+   } else {
+      Action::Pass
+   };
+   let percent = crate::themes::radius();
+   let tracking = crate::icons::tracking();
+   if percent != 100 || tracking {
+      let bytes = match &action {
+         Action::Drop => return (action, guard),
+         Action::Pass => batch,
+         Action::Replace(bytes) => bytes,
+      };
+      if let Ok(mut ops) = decode(bytes) {
+         let mut changed = false;
+         if percent != 100 {
+            changed |= scale_radii(&mut ops, percent);
+         }
+         if tracking {
+            changed |= crate::icons::swap_icons(&mut ops);
+         }
+         if changed {
+            return (Action::Replace(encode(&ops)), guard);
+         }
+      }
    }
-   (consult(batch, |sink, batch| sink.ops(batch)), guard)
+   (action, guard)
 }
 
 /// A host-to-guest dispatch frame, through Discord's replies, host events and
 /// the sinks.
 fn dispatched(payload: &[u8]) -> Action {
+   crate::themes::observe(payload);
    let mut replaced = match discord::filter(payload) {
       Action::Drop => return Action::Drop,
       Action::Pass => None,
@@ -205,10 +267,25 @@ pub fn ready() -> bool {
 /// Returns false until the guest has called the host once. Never call it on
 /// the main thread, the guest may hold the UI lock while it waits on that
 /// thread.
-pub fn apply_ops(batch: &[u8]) -> bool {
-   let mut frame = vec![0; 4];
-   frame.extend_from_slice(batch);
+pub fn apply_ops(ops: Vec<Op>) -> bool {
    let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   send_ops(ops)
+}
+
+/// Sends UI ops built while holding the UI lock, so the ids they name cannot
+/// change between building and sending.
+pub fn apply_ops_with(build: impl FnOnce() -> Vec<Op>) -> bool {
+   let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   send_ops(build())
+}
+
+fn send_ops(mut ops: Vec<Op>) -> bool {
+   scale_radii(&mut ops, crate::themes::radius());
+   if crate::icons::tracking() {
+      crate::icons::swap_icons(&mut ops);
+   }
+   let mut frame = vec![0; 4];
+   frame.extend(encode(&ops));
    invoke(&frame)
 }
 
@@ -227,9 +304,21 @@ pub fn inject(frame: &[u8]) -> bool {
 /// Queues a raw dispatch frame, such as a rewritten `@http` reply, for the
 /// guest thread.
 pub fn dispatch_deferred(frame: Vec<u8>) {
+   defer_here(frame);
+   backend::wake();
+}
+
+/// Queues `frame` for the guest without waking it, from the guest thread
+/// before the dispatch it runs in delivers what waits.
+pub fn defer_here(frame: Vec<u8>) {
    DEFERRED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .push(frame);
+}
+
+/// Has the guest thread dispatch soon, which delivers queued frames and
+/// advances a theme change.
+pub fn wake() {
    backend::wake();
 }

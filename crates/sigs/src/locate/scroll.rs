@@ -28,7 +28,11 @@ use crate::{
          Val,
       },
    },
-   locate::x86_frame,
+   locate::{
+      modal::ListenerPush,
+      vec_push::VecPush,
+      x86_frame,
+   },
 };
 
 const SOURCE: &str = "elements/div.rs";
@@ -73,9 +77,9 @@ pub struct ScrollHandle {
 pub struct MouseMove {
    /// `Interactivity` offset of the listener `Vec<Box<dyn Fn(..)>>`.
    pub listeners:      usize,
-   /// The listener `Vec`'s `push(vec, data, vtable)`. Windows folds every
-   /// boxed-listener `Vec`'s into one.
-   pub push:           usize,
+   /// How the listener `Vec` takes a boxed listener. Windows folds every
+   /// boxed-listener `Vec`'s push into one.
+   pub push:           ListenerPush,
    /// `MouseMoveEvent::position`, `x` then `y`.
    pub position:       usize,
    /// `MouseMoveEvent::pressed_button: Option<MouseButton>`, one byte.
@@ -173,15 +177,82 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
          }
       })
       .collect::<Vec<_>>();
-   let (handle_at, handle, tracked, borrow) = loads.iter().find_map(|&(at, reg, offset)| {
-      borrows_mut(&steps[at + 1..steps.len().min(at + 1 + BORROW_REACH)], reg)
-         .map(|flag| (at, reg, offset, flag))
-   })?;
+   let (handle_at, handle, tracked, borrow, split) =
+      loads.iter().find_map(|&(at, reg, offset)| {
+         let tail = &steps[at + 1..];
+         if let Some(flag) = borrows_mut(&tail[..tail.len().min(BORROW_REACH)], reg) {
+            return Some((at, reg, offset, flag, None));
+         }
+         // Win64 101989 copies the bounds before marking the borrow.
+         if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+            return None;
+         }
+         let flag = borrows_mut(&tail[..tail.len().min(16)], reg)?;
+         let fields = split_range(ix, tail, reg, flag)?;
+         Some((at, reg, offset, flag, Some(fields)))
+      })?;
    let scroll_offset = loads
       .iter()
       .find(|&&(at, _, offset)| at < handle_at && offset != tracked)?
       .2;
-   let writes = biased_writes(ix, &steps[handle_at..], handle);
+   let (bounds, max_offset) = match split {
+      Some(fields) => fields,
+      None => packed_range(ix, &steps[handle_at..], handle, borrow)?,
+   };
+   Some(Clamp {
+      tracked: usize::try_from(tracked).ok()?,
+      scroll_offset: usize::try_from(scroll_offset).ok()?,
+      borrow: usize::try_from(borrow).ok()?,
+      bounds,
+      max_offset,
+   })
+}
+
+/// Win64 advances the handle to the `RefCell` payload for a second borrow.
+/// Its two range floats follow the same bounds it wrote in the first borrow.
+fn split_range(
+   ix: &Index<'_>,
+   steps: &[Step],
+   handle: Reg,
+   borrow: isize,
+) -> Option<(usize, usize)> {
+   let bias = borrow + 8;
+   let at = steps.windows(2).position(|pair| {
+      pair[0].op
+         == Op::Store {
+            value:  Value::Imm(u64::MAX),
+            base:   handle,
+            offset: borrow,
+            size:   8,
+         }
+         && pair[1].op
+            == Op::Offset {
+               reg:    handle,
+               base:   handle,
+               offset: bias,
+            }
+   })?;
+   let before = biased_writes(ix, &steps[..at], handle);
+   let after = biased_writes(ix, &steps[at + 2..], handle);
+   let &[(bounds, 16), (x, 4), (y, 4)] = after.as_slice() else {
+      return None;
+   };
+   if bounds < 0 || x != bounds + 16 || y != x + 4 || !before.contains(&(bounds + bias, 16)) {
+      return None;
+   }
+   Some((
+      usize::try_from(bounds + bias).ok()?,
+      usize::try_from(x + bias).ok()?,
+   ))
+}
+
+fn packed_range(
+   ix: &Index<'_>,
+   steps: &[Step],
+   handle: Reg,
+   borrow: isize,
+) -> Option<(usize, usize)> {
+   let writes = biased_writes(ix, steps, handle);
    let sized = |size: usize| {
       let found = writes
          .iter()
@@ -193,13 +264,7 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
          _ => None,
       }
    };
-   Some(Clamp {
-      tracked:       usize::try_from(tracked).ok()?,
-      scroll_offset: usize::try_from(scroll_offset).ok()?,
-      borrow:        usize::try_from(borrow).ok()?,
-      bounds:        sized(16)?,
-      max_offset:    sized(8)?,
-   })
+   Some((sized(16)?, sized(8)?))
 }
 
 /// The borrow flag of `RefCell::borrow_mut` on what `reg` points at: `cmp
@@ -380,7 +445,8 @@ fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
       .filter(|func| func.size() <= SHORT * 4 && allocations(ix, func) >= 3)
       .filter(|func| {
          let steps = func.steps();
-         if reads_args(ix, &steps) {
+         // macOS x86-64 101557 has a lookalike filling its handles from statics.
+         if reads_args(ix, &steps) || steps.iter().any(|step| matches!(step.op, Op::Global { .. })) {
             return false;
          }
          let stores = |want: fn(&Op, isize) -> bool| steps.iter().any(|step| want(&step.op, offset));
@@ -424,21 +490,24 @@ struct Pushed {
    push:      usize,
    listeners: isize,
    wrapper:   usize,
+   /// Whether `push` is the `grow_one` of a push inlined into its caller.
+   inline:    bool,
 }
 
-pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
+/// The listener pushes in functions of their own: `this + listeners` and the
+/// vtable set up before the jump to `push(vec, data, vtable)`.
+fn head_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
    // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
    // `push rbp; mov rbp, rsp`.
    const HEAD: usize = 8;
    const CALL_SLOT: usize = 5;
-   x86(ix)?;
    let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
    let width = ix.image.pointer_width;
    let opens = |step: &Step| {
       matches!(step.op, Op::Offset { reg, base, offset }
          if reg == vec && base == vec && LISTENERS.contains(&offset))
    };
-   let pushes = ix
+   Ok(ix
       .heads(HEAD, |head| {
          head[x86_frame(ix, head)..].iter().take(2).any(opens)
       })
@@ -471,18 +540,35 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
             push,
             listeners,
             wrapper,
+            inline: false,
          })
       })
-      .collect::<Vec<Pushed>>();
-   let mut drags = pushes
-      .iter()
-      .filter_map(|found| {
-         let wrapper = ix.func(found.wrapper).ok()?;
-         drag_wrapper(ix, &wrapper).map(|layout| (found.listeners, layout))
-      })
-      .collect::<Vec<(isize, (usize, usize, usize))>>();
-   drags.sort_unstable();
-   drags.dedup();
+      .collect())
+}
+
+pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
+   x86(ix)?;
+   let pushes = head_pushes(ix)?;
+   let drags_of = |pushes: &[Pushed]| {
+      let mut drags = pushes
+         .iter()
+         .filter_map(|found| {
+            let wrapper = ix.func(found.wrapper).ok()?;
+            drag_wrapper(ix, &wrapper).map(|layout| (found.listeners, layout))
+         })
+         .collect::<Vec<(isize, (usize, usize, usize))>>();
+      drags.sort_unstable();
+      drags.dedup();
+      drags
+   };
+   let mut drags = drags_of(&pushes);
+   let pushes = if drags.is_empty() {
+      let inline = inline_pushes(ix);
+      drags = drags_of(&inline);
+      inline
+   } else {
+      pushes
+   };
    let [(listeners, (hitbox_bounds, position, pressed_button))] = drags[..] else {
       return Err(format!("on_drag_move wrappers disagree: {drags:x?}"));
    };
@@ -506,15 +592,91 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    );
    wrappers.sort_unstable();
    wrappers.dedup();
-   let left = left_button(ix, &wrappers, pressed_button)?;
+   let inline = pushes.iter().any(|found| found.inline);
+   let mut left = left_button(ix, &wrappers, pressed_button)?;
+   if left.is_none() && !inline {
+      // Intel macOS keeps a `push` copy per crate, and the drag wrappers
+      // pushed through this one never compare the button themselves.
+      let mut copied = push_copies(ix, push)
+         .into_iter()
+         .flat_map(|copy| pushed_wrappers(ix, copy, listeners))
+         .collect::<Vec<usize>>();
+      copied.sort_unstable();
+      copied.dedup();
+      left = left_button(ix, &copied, pressed_button)?;
+   }
    Ok(MouseMove {
       listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
-      push,
+      push: if inline {
+         ListenerPush::Grow(push)
+      } else {
+         ListenerPush::Call(push)
+      },
       position,
       pressed_button,
       left,
       hitbox_bounds,
    })
+}
+
+/// The listener pushes 2.0.101557 inlines: `grow_one(this + listeners)` of a
+/// `Vec<Box<dyn ..>>` when full, after loading the listener's vtable.
+fn inline_pushes(ix: &Index<'_>) -> Vec<Pushed> {
+   const CALL_SLOT: usize = 5;
+   const REACH: usize = 40;
+   let (Some(raw), Some(cap)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Vec::new();
+   };
+   let width = ix.image.pointer_width;
+   let grows = ix
+      .heads(6, |head| {
+         head.iter().any(|step| {
+            matches!(step.op, Op::Load { reg, base, offset: 0, size: 8 }
+               if reg == cap && base == raw)
+         })
+      })
+      .iter()
+      .map(|func| func.start)
+      .filter(|&grow| VecPush::decode(ix, grow) == Ok(VecPush::Inline { grow, size: 0x10 }))
+      .collect::<Vec<_>>();
+   let mut found = Vec::new();
+   for &grow in &grows {
+      let Ok(func) = ix.func(grow) else { continue };
+      for parent in func.callers().iter() {
+         let steps = parent.steps();
+         for (at, step) in steps.iter().enumerate() {
+            if step.op != Op::Call(grow) {
+               continue;
+            }
+            let before = &steps[at.saturating_sub(REACH)..at];
+            let listeners = before.iter().rev().take(3).find_map(|prev| {
+               match prev.op {
+                  Op::Offset { reg, offset, .. } if reg == raw && LISTENERS.contains(&offset) => {
+                     Some(offset)
+                  },
+                  _ => None,
+               }
+            });
+            let wrapper = before.iter().rev().find_map(|prev| {
+               match prev.op {
+                  Op::Addr { target, .. } => ix.image.read_usize(target + CALL_SLOT * width),
+                  _ => None,
+               }
+            });
+            if let (Some(listeners), Some(wrapper)) = (listeners, wrapper)
+               && ix.image.is_code(wrapper)
+            {
+               found.push(Pushed {
+                  push: grow,
+                  listeners,
+                  wrapper,
+                  inline: true,
+               });
+            }
+         }
+      }
+   }
+   found
 }
 
 /// `on_drag_move`'s wrapper builds a `DragMoveEvent` from a copy of the event
@@ -632,6 +794,24 @@ fn pushed_wrappers(ix: &Index<'_>, push: usize, listeners: isize) -> Vec<usize> 
    found
 }
 
+/// Functions as long as `push` making the same calls, its identical copies,
+/// found through the growth routine it calls first.
+fn push_copies(ix: &Index<'_>, push: usize) -> Vec<usize> {
+   let Ok(func) = ix.func(push) else {
+      return Vec::new();
+   };
+   let calls = func.calls();
+   let Some(grow) = calls.first().and_then(|&grow| ix.func(grow).ok()) else {
+      return Vec::new();
+   };
+   grow
+      .callers()
+      .iter()
+      .filter(|copy| copy.size() == func.size() && copy.calls() == calls)
+      .map(|copy| copy.start)
+      .collect()
+}
+
 /// The value move listeners compare `pressed_button` with most: Discord's drag
 /// handlers only follow the left button.
 fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Found<Option<u8>> {
@@ -645,6 +825,8 @@ fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Fou
       let steps = wrapper.steps();
       let events = holders(ix.isa, &steps, event);
       for (step, events) in steps.iter().zip(events) {
+         // 0xFF is `None`: a listener that only checks some button is down
+         // compares with it before matching the button another way.
          if let Op::CmpMem {
             base,
             offset,
@@ -652,6 +834,7 @@ fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Fou
             value,
          } = step.op
             && offset == button
+            && value != 0xFF
             && events & 1 << base != 0
          {
             *counts.entry(value).or_default() += 1;
@@ -670,4 +853,34 @@ fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Fou
       _ => return Err(format!("pressed_button comparisons: {ranked:x?}")),
    };
    u8::try_from(value).map(Some).map_err(|err| err.to_string())
+}
+
+#[test]
+fn split_range_needs_the_same_bounds_across_borrows() {
+   use crate::index::test_image::{
+      BASE,
+      macho,
+   };
+
+   let find = |bounds, y| {
+      let code = vec![
+         0x48, 0x8B, 0x41, 0x78, // load scroll_offset
+         0x48, 0x8B, 0x51, 0x70, // load tracked_scroll_handle
+         0x48, 0x83, 0x7A, 0x10, 0, // check borrow
+         0x75, 0x02, 0x90, 0x90, 0x0F, 0x11, 0x42, bounds, // first bounds
+         0x90, 0x90, 0x90, 0x48, 0xC7, 0x42, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0xFF, 0x42,
+         0x10, // release
+         0x48, 0xC7, 0x42, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x83, 0xC2,
+         0x18, // advance to payload
+         0xF3, 0x0F, 0x11, 0x42, 0x40, // x
+         0xF3, 0x0F, 0x11, 0x4A, y, 0x0F, 0x11, 0x52, 0x30, // second bounds
+         0xC3,
+      ];
+      let image = macho(code, &[1]);
+      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      clamp_layout(&ix, &ix.func(BASE).unwrap()).map(|clamp| (clamp.bounds, clamp.max_offset))
+   };
+   assert_eq!(find(0x48, 0x44), Some((0x48, 0x58)));
+   assert_eq!(find(0x40, 0x44), None);
+   assert_eq!(find(0x48, 0x48), None);
 }

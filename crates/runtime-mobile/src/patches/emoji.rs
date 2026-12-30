@@ -67,11 +67,11 @@ pub(super) fn pick_sticker_press(id: &str, frame: &[u8]) -> Vec<Op> {
    Vec::new()
 }
 
-fn give_back(frame: &[u8]) {
+pub fn give_back(frame: &[u8]) {
    patches().resent.push(frame.to_owned());
    if !bridge::inject(frame) {
       patches().resent.retain(|sent| *sent != frame);
-      log::warn!("patches: the picker did not take the press back");
+      log::warn!("patches: Phoenix did not take a press back");
    }
 }
 
@@ -90,19 +90,25 @@ impl Patches {
 }
 
 /// Hooks Phoenix's emoji check. Runs from the loader's constructor, before any
-/// thread can be inside the check, because an arm32 hook rewrites 8 bytes of
-/// it and a thread there would run the half-written jump.
+/// thread can be inside the check, since the hook patches its first
+/// instruction.
 #[cfg_attr(
-   not(all(
-      target_os = "android",
-      any(target_arch = "aarch64", target_arch = "arm")
+   not(any(
+      all(
+         target_os = "android",
+         any(target_arch = "aarch64", target_arch = "arm")
+      ),
+      all(target_os = "ios", target_arch = "aarch64")
    )),
-   allow(clippy::missing_const_for_fn, reason = "only Android ARM has the hook")
+   allow(clippy::missing_const_for_fn, reason = "only mobile ARM has the hook")
 )]
 pub(super) fn install() {
-   #[cfg(all(
-      target_os = "android",
-      any(target_arch = "aarch64", target_arch = "arm")
+   #[cfg(any(
+      all(
+         target_os = "android",
+         any(target_arch = "aarch64", target_arch = "arm")
+      ),
+      all(target_os = "ios", target_arch = "aarch64")
    ))]
    check::install();
 }
@@ -112,29 +118,38 @@ pub(super) fn install() {
 /// statuses and the rest keep Phoenix's answer, and nothing else about Nitro
 /// changes.
 #[cfg_attr(
-   not(all(
-      target_os = "android",
-      any(target_arch = "aarch64", target_arch = "arm")
+   not(any(
+      all(
+         target_os = "android",
+         any(target_arch = "aarch64", target_arch = "arm")
+      ),
+      all(target_os = "ios", target_arch = "aarch64")
    )),
    allow(
       clippy::missing_const_for_fn,
       unused_variables,
-      reason = "only Android ARM has the hook"
+      reason = "only mobile ARM has the hook"
    )
 )]
 pub(super) fn unlock(on: bool) {
-   #[cfg(all(
-      target_os = "android",
-      any(target_arch = "aarch64", target_arch = "arm")
+   #[cfg(any(
+      all(
+         target_os = "android",
+         any(target_arch = "aarch64", target_arch = "arm")
+      ),
+      all(target_os = "ios", target_arch = "aarch64")
    ))]
    check::unlock(on);
 }
 
 /// The hook on Phoenix's `getEmojiUnavailableReason`, `u8 f(&Emoji,
 /// &EmojiContext)`, where 0xFF means usable and 2 premium locked.
-#[cfg(all(
-   target_os = "android",
-   any(target_arch = "aarch64", target_arch = "arm")
+#[cfg(any(
+   all(
+      target_os = "android",
+      any(target_arch = "aarch64", target_arch = "arm")
+   ),
+   all(target_os = "ios", target_arch = "aarch64")
 ))]
 mod check {
    use std::sync::{
@@ -169,10 +184,11 @@ mod check {
 
    fn hook_check() -> Option<(Inline, usize)> {
       let image = &phoenix_runtime::state()?.image;
-      let found = crate::with_index(image, phoenix_sigs::locate::emoji_check)
+      let found = crate::located::get("emoji_check", image, true, phoenix_sigs::locate::emoji_check)
          .inspect_err(|err| log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"))
          .ok()?;
-      // ShadowHook picks ARM or Thumb by bit 0, and arm32 code is Thumb.
+      // On Android, ShadowHook picks ARM or Thumb by bit 0, and arm32 code is
+      // Thumb.
       let target = if cfg!(target_arch = "arm") {
          found.func | 1
       } else {

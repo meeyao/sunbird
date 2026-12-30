@@ -13,10 +13,12 @@ world base {
    import host;
    import log;
    import storage;
+   import secrets;
    import settings;
    import ui;
    import tweaks;
    import appearance;
+   import sounds;
    import commands;
    import regex;
    import json;
@@ -35,6 +37,9 @@ world with-rewrite {
 
 world with-discord-read {
    import discord;
+   // The `discord-handler` export takes an `entities.body`, so a plugin without the gateway
+   // grant still needs entities to build.
+   import entities;
 }
 
 world with-discord-write {
@@ -46,8 +51,32 @@ world with-http {
    import http;
 }
 
+world with-database {
+   import database;
+}
+
+world with-file-picker {
+   import file-picker;
+}
+
+world with-files {
+   import files;
+}
+
 world with-messages {
    import messages;
+}
+
+world with-native {
+   import native;
+}
+
+world with-gateway-send {
+   import gateway-send;
+}
+
+world with-global-shortcuts {
+   import global-shortcuts;
 }
 
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
@@ -57,13 +86,33 @@ world plugin {
    include with-rewrite;
    include with-discord-write;
    include with-http;
+   include with-database;
+   include with-files;
+   include with-file-picker;
    include with-messages;
+   include with-native;
+   include with-gateway-send;
+   include with-global-shortcuts;
    export settings-handler;
    export ui-handler;
+   export menu-handler;
+   export click-handler;
+   export edited-handler;
+   export lens-handler;
    export commands-handler;
+   export arguments-handler;
+   export suggestions-handler;
+   export invocations-handler;
+   export option-suggestions-handler;
    export gateway-handler;
    export rewrite-handler;
    export discord-handler;
    export discord-write-handler;
    export messages-handler;
+   export gif-handler;
+   export voice-join-handler;
+   export account-handler;
+   export stopping-handler;
+   export gateway-send-handler;
+   export dm-list-handler;
 }

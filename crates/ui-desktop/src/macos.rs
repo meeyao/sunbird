@@ -1,7 +1,9 @@
 //! macOS desktop backend. Clipboard, links, notifications and the file picker
 //! go through the system's own command-line tools, and the tray is an
 //! `NSStatusItem` made through the Objective-C runtime on Discord's main
-//! thread, so the crate links nothing beyond libSystem.
+//! thread, and plugin secrets use the system keychain.
+
+#[path = "../../keychain.rs"] mod keychain;
 
 use std::{
    ffi::{
@@ -11,7 +13,10 @@ use std::{
       c_void,
    },
    io::Write as _,
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    process::{
       Command,
       Stdio,
@@ -32,6 +37,8 @@ use crate::{
    Autostart,
    DesktopHost,
    Error,
+   Pick,
+   Pointer,
    TrayAction,
 };
 
@@ -104,6 +111,14 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn pointer() -> Option<Pointer> {
+      input::pointer()
+   }
+
+   fn window_size() -> Option<(f32, f32)> {
+      input::window_size()
+   }
+
    fn alert(title: &str, body: &str) {
       let _ = osascript(
          "display alert (item 1 of argv) message (item 2 of argv) as warning",
@@ -185,23 +200,61 @@ impl DesktopHost for Host {
       }
    }
 
+   fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+      keychain::get(owner, name).map_err(platform)
+   }
+
+   fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+      keychain::set(owner, name, value).map_err(platform)
+   }
+
    fn open(target: &str) -> Result<(), Error> {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
-   fn pick_js_path() -> Option<PathBuf> {
+   fn set_app_icon(icon: Option<&Path>) -> Result<(), Error> {
+      let path = icon.map(|path| path.to_string_lossy().into_owned());
+      on_main(move || {
+         // SAFETY: on the main thread, inside the run loop's autorelease
+         // pool. A nil image puts the bundle's own icon back.
+         unsafe {
+            let image = match &path {
+               Some(path) => {
+                  let image = send_id(
+                     send(class(c"NSImage"), sel(c"alloc")),
+                     sel(c"initWithContentsOfFile:"),
+                     ns_string(path),
+                  );
+                  if image.is_null() {
+                     log::warn!("app icon: AppKit could not read {path}");
+                     return;
+                  }
+                  send(image, sel(c"autorelease"))
+               },
+               None => ptr::null_mut(),
+            };
+            let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
+            send_id_unit(app, sel(c"setApplicationIconImage:"), image);
+         }
+      });
+      Ok(())
+   }
+
+   fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      let (title, extensions) = (pick.title, pick.extensions);
       // SAFETY: only reads the calling thread's identity.
       if unsafe { pthread_main_np() } != 0 {
          // SAFETY: on the main thread inside its run loop's autorelease pool.
-         return unsafe { pick_js_open_panel() };
+         return unsafe { file_panel(title, extensions, save) };
       }
+      let save = save.map(str::to_owned);
       let (tx, rx) = mpsc::channel();
       on_main(move || {
          // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { pick_js_open_panel() };
+         let picked = unsafe { file_panel(title, extensions, save.as_deref()) };
          let _ = tx.send(picked);
       });
-      rx.recv().ok().flatten()
+      rx.recv().map_err(|_| Error::Unsupported)?
    }
 
    fn notify(title: &str, body: &str) {
@@ -225,13 +278,20 @@ impl DesktopHost for Host {
    }
 
    fn start_tray() {
-      static STARTED: Once = Once::new();
-      STARTED.call_once(|| {
-         on_main(start_status_item);
+      TRAY_STARTED.call_once(|| {
+         on_main(sync_status_item);
          on_main(start_shortcuts);
       });
    }
+
+   fn sync_tray_icon() {
+      if TRAY_STARTED.is_completed() {
+         on_main(sync_status_item);
+      }
+   }
 }
+
+static TRAY_STARTED: Once = Once::new();
 
 /// Re-renders every visible window, from any thread. A dirty layer alone only
 /// presents GPUI's last frame, while a key status change makes GPUI refresh
@@ -310,28 +370,36 @@ unsafe fn write_pasteboard(text: &str) -> bool {
 /// # Safety
 ///
 /// Must run on the main thread inside an autorelease pool.
-unsafe fn pick_js_open_panel() -> Option<PathBuf> {
+unsafe fn file_panel(
+   title: &str,
+   extensions: &[&str],
+   save: Option<&str>,
+) -> Result<Option<PathBuf>, Error> {
    const MODAL_OK: isize = 1;
    // SAFETY: on the main thread; every AppKit object is checked for nil.
    unsafe {
-      let cls = class(c"NSOpenPanel");
-      if cls.is_null() {
-         return None;
-      }
-      let panel = send(cls, sel(c"openPanel"));
+      let panel = if save.is_some() {
+         send(class(c"NSSavePanel"), sel(c"savePanel"))
+      } else {
+         send(class(c"NSOpenPanel"), sel(c"openPanel"))
+      };
       if panel.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
-      send_id(
-         panel,
-         sel(c"setTitle:"),
-         ns_string("Install Sunbird Plugin (.js)"),
-      );
-      send_bool(panel, sel(c"setCanChooseFiles:"), true);
-      send_bool(panel, sel(c"setCanChooseDirectories:"), false);
-      send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
-      let types = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), ns_string("js"));
-      if !types.is_null() {
+      send_id(panel, sel(c"setTitle:"), ns_string(title));
+      if let Some(name) = save {
+         send_id(panel, sel(c"setNameFieldStringValue:"), ns_string(name));
+      } else {
+         send_bool(panel, sel(c"setCanChooseFiles:"), true);
+         send_bool(panel, sel(c"setCanChooseDirectories:"), false);
+         send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
+      }
+      let types = send(class(c"NSMutableArray"), sel(c"array"));
+      // No extensions allow any file, which an empty list would not.
+      if !types.is_null() && !extensions.is_empty() {
+         for ext in extensions {
+            send_id(types, sel(c"addObject:"), ns_string(ext));
+         }
          send_id(panel, sel(c"setAllowedFileTypes:"), types);
       }
       let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
@@ -339,22 +407,24 @@ unsafe fn pick_js_open_panel() -> Option<PathBuf> {
          send_bool(app, sel(c"activateIgnoringOtherApps:"), true);
       }
       if send_tag(panel, sel(c"runModal")) != MODAL_OK {
-         return None;
+         return Ok(None);
       }
       let url = send(panel, sel(c"URL"));
       if url.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
       let path = send(url, sel(c"path"));
       if path.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
       let utf8 = send_cstr(path, sel(c"UTF8String"));
       if utf8.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
-      let text = CStr::from_ptr(utf8).to_str().ok()?;
-      (!text.is_empty()).then(|| PathBuf::from(text))
+      let text = CStr::from_ptr(utf8)
+         .to_str()
+         .map_err(|_| Error::Unsupported)?;
+      Ok((!text.is_empty()).then(|| PathBuf::from(text)))
    }
 }
 
@@ -413,8 +483,10 @@ macro_rules! msg_send {
 }
 
 msg_send!(send() -> Id);
+msg_send!(send_unit() -> ());
 msg_send!(send_id(arg: Id) -> Id);
 msg_send!(send_id_unit(arg: Id) -> ());
+msg_send!(send_id_bool(arg: Id) -> bool);
 msg_send!(send_id2_bool(a: Id, b: Id) -> bool);
 msg_send!(send_bool(arg: bool) -> ());
 msg_send!(send_get_bool() -> bool);
@@ -450,6 +522,30 @@ unsafe fn ns_string(text: &str) -> Id {
          sel(c"stringWithUTF8String:"),
          cstr.as_ptr(),
       )
+   }
+}
+
+/// A string from the running bundle's `Info.plist`, like `CFBundleIconFile`.
+#[must_use]
+pub fn bundle_info(key: &str) -> Option<String> {
+   let key = CString::new(key).ok()?;
+   // SAFETY: `NSBundle` reads are thread-safe, the key is copied into an
+   // `NSString`, and the UTF-8 view is copied before the pool can drain. A
+   // value that is no string answers nil to no selector we send: the class
+   // check comes first.
+   unsafe {
+      let bundle = send(class(c"NSBundle"), sel(c"mainBundle"));
+      let key = send_str(
+         class(c"NSString"),
+         sel(c"stringWithUTF8String:"),
+         key.as_ptr(),
+      );
+      let value = send_id(bundle, sel(c"objectForInfoDictionaryKey:"), key);
+      if value.is_null() || !send_id_bool(value, sel(c"isKindOfClass:"), class(c"NSString")) {
+         return None;
+      }
+      let utf8 = send_cstr(value, sel(c"UTF8String"));
+      (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
    }
 }
 
@@ -515,23 +611,56 @@ unsafe fn target_object(name: &CStr, methods: &[(&CStr, *const c_void, &CStr)]) 
    unsafe { send(send(target, sel(c"alloc")), sel(c"init")) }
 }
 
-fn start_status_item() {
+/// The retained status item while it shows, else 0. Only the main thread
+/// touches it.
+static STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
+/// The menu, built once and kept for the life of the process.
+static TRAY_MENU: AtomicUsize = AtomicUsize::new(0);
+
+/// Creates or removes the status item to match [`crate::tray_icon_shown`].
+/// Hiding removes it rather than calling `setVisible:`, whose state `AppKit`
+/// may save in Discord's defaults under an autosave name that another status
+/// item could get at the next launch.
+fn sync_status_item() {
+   let item = STATUS_ITEM.load(Ordering::Relaxed) as Id;
+   match (crate::tray_icon_shown(), item.is_null()) {
+      (true, true) => {
+         // SAFETY: on the main thread, through `on_main`.
+         let item = unsafe { start_status_item() };
+         STATUS_ITEM.store(item as usize, Ordering::Relaxed);
+      },
+      (false, false) => {
+         STATUS_ITEM.store(0, Ordering::Relaxed);
+         // SAFETY: on the main thread; `item` is the status item this
+         // retained, released once here.
+         unsafe {
+            let bar = send(class(c"NSStatusBar"), sel(c"systemStatusBar"));
+            send_id_unit(bar, sel(c"removeStatusItem:"), item);
+            send_unit(item, sel(c"release"));
+         }
+      },
+      _ => {},
+   }
+}
+
+/// The retained status item with its menu, nil when `AppKit` is missing.
+///
+/// # Safety
+///
+/// On the main thread.
+unsafe fn start_status_item() -> Id {
    /// `NSVariableStatusItemLength`.
    const VARIABLE_LENGTH: f64 = -1.0;
 
    // SAFETY: on the main thread; every object is checked for nil before
-   // anything depends on it, and the item, menu and target are kept for the
-   // life of the process.
+   // anything depends on it, and the menu and target are kept for the life
+   // of the process.
    unsafe {
       let bar = send(class(c"NSStatusBar"), sel(c"systemStatusBar"));
-      let target = target_object(c"SunbirdTrayTarget", &[(
-         c"sunbirdTray:",
-         tray_clicked as *const c_void,
-         c"v@:@",
-      )]);
-      if bar.is_null() || target.is_null() {
+      let menu = tray_menu();
+      if bar.is_null() || menu.is_null() {
          log::info!("tray: AppKit is not available");
-         return;
+         return ptr::null_mut();
       }
       let item = send(
          send_f64(bar, sel(c"statusItemWithLength:"), VARIABLE_LENGTH),
@@ -550,7 +679,32 @@ fn start_status_item() {
          send_id(button, sel(c"setImage:"), image);
       }
       send_id(button, sel(c"setToolTip:"), ns_string("Sunbird"));
+      send_id(item, sel(c"setMenu:"), menu);
+      item
+   }
+}
 
+/// The status item's menu, built on first use.
+///
+/// # Safety
+///
+/// On the main thread.
+unsafe fn tray_menu() -> Id {
+   let built = TRAY_MENU.load(Ordering::Relaxed) as Id;
+   if !built.is_null() {
+      return built;
+   }
+   // SAFETY: on the main thread; the menu and target are kept for the life
+   // of the process.
+   unsafe {
+      let target = target_object(c"SunbirdTrayTarget", &[(
+         c"sunbirdTray:",
+         tray_clicked as *const c_void,
+         c"v@:@",
+      )]);
+      if target.is_null() {
+         return ptr::null_mut();
+      }
       let menu = send_id(
          send(class(c"NSMenu"), sel(c"alloc")),
          sel(c"initWithTitle:"),
@@ -566,9 +720,9 @@ fn start_status_item() {
                   ns_string(action.label()),
                   sel(c"sunbirdTray:"),
                   // An uppercase key adds Shift to the default Command, so
-                  // the menu shows the monitor's Shift-Command-C.
+                  // the menu shows the monitor's Shift-Command-X.
                   ns_string(if matches!(action, TrayAction::OpenDevtools) {
-                     "C"
+                     "X"
                   } else {
                      ""
                   }),
@@ -580,7 +734,8 @@ fn start_status_item() {
          );
          send_id(menu, sel(c"addItem:"), menu_item);
       }
-      send_id(item, sel(c"setMenu:"), menu);
+      TRAY_MENU.store(menu as usize, Ordering::Relaxed);
+      menu
    }
 }
 
@@ -591,14 +746,15 @@ struct Shortcut {
    run:       fn(),
 }
 
-/// Sunbird's shortcuts while Discord is focused: Command-Shift-C opens its
+/// Sunbird's shortcuts while Discord is focused: Command-Shift-X opens its
 /// `DevTools`, which Discord leaves free. Matched by physical key code so
 /// non-Latin layouts (Russian, Greek, etc.) trigger the same key.
-const KVK_ANSI_C: u16 = 0x08;
+const KVK_ANSI_X: u16 = 0x07;
+const KVK_F1: u16 = 0x7A;
 const SHORTCUTS: [Shortcut; 1] = [Shortcut {
    modifiers: COMMAND_SHIFT,
-   code:      KVK_ANSI_C,
-   label:     "c",
+   code:      KVK_ANSI_X,
+   label:     "x",
    run:       crate::open_devtools,
 }];
 
@@ -641,6 +797,9 @@ extern "C" fn key_down(_block: *const Block, event: Id) -> Id {
          send_usize(event, sel(c"modifierFlags")),
       )
    };
+   if code == KVK_F1 && crate::f1_taken() {
+      return ptr::null_mut();
+   }
    let pressed = flags & MODIFIERS;
    let Some(shortcut) = SHORTCUTS
       .iter()
@@ -725,6 +884,6 @@ fn start_shortcuts() {
    if monitor.is_null() {
       log::info!("shortcuts: AppKit refused the key monitor");
    } else {
-      log::info!("shortcuts: Command-Shift-C opens DevTools");
+      log::info!("shortcuts: Command-Shift-X opens DevTools");
    }
 }

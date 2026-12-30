@@ -46,6 +46,9 @@ pub struct ScaleFadeLayout {
    pub scale_from:         usize,
    pub origin:             usize,
    pub fade:               usize,
+   /// The flag that makes the wrapper `size_full`. Only later modal layers
+   /// set it.
+   pub size_full:          Option<usize>,
 }
 
 /// Discord's `ScaleFade::into_any_element`, its `Location` static, and its
@@ -145,18 +148,30 @@ pub fn scale_fade(ix: &Index<'_>) -> Found<ScaleFade> {
       return Err("ScaleFade caller_loc (x1) not found".to_owned());
    }
 
-   // `fcmp sN, #0.0` clamps `progress` for the modal scrim.
+   // `fcmp sN, #0.0` clamps `progress` for the modal scrim, either on its
+   // register or on an `fcsel sN, sA, sB` choosing between it and another.
    let mut clamped = [false; 32];
+   let mut selected = [0_u32; 32];
    for step in &steps[..call_at] {
-      if let Native::Arm64(Insn::Other(word)) = step.native
-         && word & 0xFFFF_FC1F == 0x1E20_2008
-      {
-         clamped[((word >> 5) & 0x1F) as usize] = true;
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         continue;
+      };
+      let rn = ((word >> 5) & 0x1F) as usize;
+      if word & 0xFFFF_FC1F == 0x1E20_2008 {
+         clamped[rn] = true;
+         for (reg, from) in clamped.iter_mut().enumerate() {
+            *from |= selected[rn] & 1 << reg != 0;
+         }
+      } else if word & 0xFFE0_0C00 == 0x1E20_0C00 {
+         let rm = (word >> 16) & 0x1F;
+         selected[(word & 0x1F) as usize] = 1 << rn | 1 << rm;
       }
    }
 
    let fields = base..base + size;
-   let window = &steps[anchor_at.saturating_sub(6)..call_at];
+   // Windows arm64 2.0.101557 sets the name's length 20 instructions ahead
+   // of the load.
+   let window = &steps[anchor_at.saturating_sub(24)..call_at];
    Ok(ScaleFade {
       into_any: into_any.start,
       caller_loc,
@@ -184,7 +199,7 @@ impl Frame {
          .iter()
          .find_map(|&(src, dst)| {
             (src <= ss_slot && ss_slot < src + 32 && fields.contains(&dst))
-               .then_some((src, dst - base))
+               .then(|| (src, dst - base))
          })
          .ok_or("ScaleFade element_id copy not found")?;
       let id_fields = id_tmp..id_tmp + 0x28;
@@ -192,7 +207,7 @@ impl Frame {
          .byte_imm
          .iter()
          .find_map(|&(slot, val)| {
-            (id_fields.contains(&slot) && slot != ss_slot).then_some((slot - id_tmp, val))
+            (id_fields.contains(&slot) && slot != ss_slot).then(|| (slot - id_tmp, val))
          })
          .ok_or("ScaleFade ElementId tag not found")?;
       let element_id_key = self
@@ -200,7 +215,7 @@ impl Frame {
          .iter()
          .find_map(|&(slot, _)| {
             (id_fields.contains(&slot) && slot != ptr_slot && slot != ptr_slot + 8)
-               .then_some(slot - id_tmp)
+               .then(|| slot - id_tmp)
          })
          .ok_or("ScaleFade ElementId key slot not found")?;
       let child_tmp = self
@@ -209,13 +224,13 @@ impl Frame {
       let child = self
          .vector_copies
          .iter()
-         .find_map(|&(src, dst)| (src == child_tmp && fields.contains(&dst)).then_some(dst - base))
+         .find_map(|&(src, dst)| (src == child_tmp && fields.contains(&dst)).then(|| dst - base))
          .ok_or("ScaleFade child copy not found")?;
       let byte_field = |value: u8| {
          self
             .byte_imm
             .iter()
-            .find_map(|&(dst, val)| (val == value && fields.contains(&dst)).then_some(dst - base))
+            .find_map(|&(dst, val)| (val == value && fields.contains(&dst)).then(|| dst - base))
       };
       let &[(r0, o0), (r1, o1)] = self.floats.as_slice() else {
          return Err(format!(
@@ -228,6 +243,15 @@ impl Frame {
          (false, true) => (o1, o0),
          _ => return Err("ScaleFade progress/scale_from ambiguous".to_owned()),
       };
+      // A halfword store can set `size_full` with the fade flag, which sits
+      // after it.
+      let mut flags = self
+         .byte_imm
+         .iter()
+         .rev()
+         .filter(|&&(dst, val)| val == 1 && fields.contains(&dst))
+         .map(|&(dst, _)| dst - base);
+      let fade = flags.next().ok_or("ScaleFade fade flag not found")?;
       Ok(ScaleFadeLayout {
          size: fields.len(),
          child,
@@ -243,7 +267,8 @@ impl Frame {
          progress,
          scale_from,
          origin: self.origin.ok_or("ScaleFade origin not found")?,
-         fade: byte_field(1).ok_or("ScaleFade fade flag not found")?,
+         fade,
+         size_full: flags.next(),
       })
    }
 }
@@ -348,6 +373,41 @@ fn reads_x1(steps: &[Step]) -> bool {
       })
 }
 
+/// The bytes halfword stores set in the frame, through `sp` or a register
+/// pointing into the frame, as flag bytes side by side can be set at once.
+fn halfword_flags(ix: &Index<'_>, window: &[Step], sp: Reg) -> Vec<(usize, u8)> {
+   let mut bytes = Vec::new();
+   let mut from_frame = [None::<isize>; 32];
+   from_frame[usize::from(sp)] = Some(0);
+   flow::walk(ix.isa, window, |_, step, regs| {
+      if let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 2,
+      } = step.op
+         && let Val::Imm(held) = regs[usize::from(value)]
+         && let Some(at) = from_frame[usize::from(base)]
+         && let Ok(at) = usize::try_from(at + offset)
+      {
+         bytes.extend((at..).zip(held.to_le_bytes()[..2].iter().copied()));
+      }
+      match step.op {
+         Op::Offset { reg, base, offset } if base == sp => {
+            from_frame[usize::from(reg)] = Some(offset);
+         },
+         _ => {
+            for (reg, slot) in from_frame.iter_mut().enumerate() {
+               if reg != usize::from(sp) && step.writes & 1 << reg != 0 {
+                  *slot = None;
+               }
+            }
+         },
+      }
+   });
+   bytes
+}
+
 /// Reads [`Frame`] off `window`, whose `sp` holds still.
 fn frame(ix: &Index<'_>, window: &[Step], sp: Reg, anchor: usize, fields: &Range<usize>) -> Frame {
    let zero = ix.isa.zero();
@@ -360,6 +420,7 @@ fn frame(ix: &Index<'_>, window: &[Step], sp: Reg, anchor: usize, fields: &Range
    let mut vectors = [None::<usize>; 32];
    // The `d` registers holding the `(0.0, 1.0)` range.
    let mut ranges = [false; 32];
+   frame.byte_imm = halfword_flags(ix, window, sp);
    flow::walk(ix.isa, window, |_, step, regs| {
       match step.op {
          Op::Store {
@@ -384,6 +445,10 @@ fn frame(ix: &Index<'_>, window: &[Step], sp: Reg, anchor: usize, fields: &Range
                8 => {
                   if regs[usize::from(value)] == Val::Addr(anchor) {
                      frame.ptr_slot = Some(offset);
+                  }
+                  // The `(0.0, 1.0)` range as one `mov` of its bits.
+                  if held == Some(u64::from(1.0f32.to_bits()) << 32) {
+                     frame.opacity_range = base(offset).or(frame.opacity_range);
                   }
                   frame.qwords.push((offset, held));
                },
@@ -485,7 +550,7 @@ fn validate(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
       (layout.element_id_key, 8),
       (layout.element_id_str, 24),
    ])?;
-   check_spans("ScaleFade", layout.size, &[
+   let mut spans = vec![
       (layout.child, layout::ANY_ELEMENT),
       (layout.opacity_range, 8),
       (layout.label_none, 1),
@@ -494,6 +559,8 @@ fn validate(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
       (layout.scale_from, 4),
       (layout.origin, 4),
       (layout.fade, 1),
-   ])?;
+   ];
+   spans.extend(layout.size_full.map(|at| (at, 1)));
+   check_spans("ScaleFade", layout.size, &spans)?;
    Ok(layout)
 }

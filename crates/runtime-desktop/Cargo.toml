@@ -6,10 +6,11 @@ license.workspace = true
 version.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+base64             = { workspace = true }
 crc32fast          = { workspace = true }
-flub               = { workspace = true }
 log                = { workspace = true }
 phoenix-hook       = { workspace = true }
+phoenix-icon       = { workspace = true }
 phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 phoenix-sigs       = { workspace = true }
 phoenix-themes     = { workspace = true }
@@ -18,13 +19,22 @@ rquickjs           = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-brotli-decompressor = "5"
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+brotli-decompressor = "6"
 sha2                = { default-features = false, version = "0.11" }
 tar                 = { default-features = false, version = "0.4" }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Properties",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_KernelStreaming",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use phoenix_runtime::{
       Engine,
       Registry,
       checked_icon,
-      restart_budget,
+      messages::cancel_on_error,
    },
    permissions::{
       Permission,
@@ -21,11 +21,13 @@ use rquickjs::{
    Function,
    Object,
    Value,
+   function::Opt,
 };
 
 use crate::{
    js::{
       Mobile,
+      Registered,
       ui::{
          context_object,
          remover,
@@ -40,13 +42,23 @@ use crate::{
    },
 };
 
+/// Whether a JS plugin registered the slash command `name`.
+pub fn has_command(engine: &Engine, name: &str) -> bool {
+   engine.with(|ctx| {
+      ctx.userdata::<Mobile<'_>>().is_some_and(|registry| {
+         registry
+            .commands
+            .borrow()
+            .contains_key(&name.to_lowercase())
+      })
+   })
+}
+
 /// Runs the slash command `text` names, if any, then every send
 /// interceptor.
 pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
    engine.with(|ctx| {
-      let (Some(core), Some(registry)) =
-         (ctx.userdata::<Registry<'_>>(), ctx.userdata::<Mobile<'_>>())
-      else {
+      let Some(registry) = ctx.userdata::<Mobile<'_>>() else {
          return Sent::Unchanged;
       };
       let argument = match context_object(&ctx, context) {
@@ -60,12 +72,17 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
       let invoked = text.strip_prefix('/').and_then(|rest| {
          let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
          let commands = registry.commands.borrow();
-         let (plugin, execute) = commands.get(&name.to_lowercase())?;
+         let command = commands.get(&name.to_lowercase())?;
          Some((
             name.to_owned(),
-            args.trim().to_owned(),
-            plugin.clone(),
-            execute.clone(),
+            phoenix_runtime::js::commands::arguments_of(
+               command.declared.parameters.as_deref(),
+               &command.declared.subcommands,
+               &[],
+               phoenix_runtime::arguments::Input::Typed(args),
+            ),
+            command.plugin.clone(),
+            command.execute.clone(),
          ))
       });
       let builtin = text
@@ -81,59 +98,70 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
          }
          return Sent::Cancel;
       }
-      if let Some((name, args, plugin, execute)) = invoked {
-         let result = match execute
-            .call::<_, Value<'_>>((args, argument.clone()))
-            .catch(&ctx)
-         {
-            Ok(result) => result,
-            Err(err) => {
-               log::error!("[{plugin}] /{name}: {err}");
-               return Sent::Cancel;
-            },
-         };
-         if result.is_promise() {
-            return Sent::Cancel;
-         }
-         let outgoing = match result.as_object() {
-            Some(object) if !result.is_string() => {
-               object.get::<_, Option<String>>("content").ok().flatten()
-            },
-            _ => result.as_string().and_then(|text| text.to_string().ok()),
-         };
-         match outgoing {
-            Some(outgoing) if !outgoing.is_empty() => value = outgoing,
-            _ => return Sent::Cancel,
+      if let Some((name, parsed, plugin, execute)) = invoked {
+         match run_command(&ctx, &argument, &name, parsed, &plugin, &execute) {
+            Some(outgoing) => value = outgoing,
+            None => return Sent::Cancel,
          }
       }
-      let interceptors = core
-         .interceptors
-         .borrow()
-         .iter()
-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
-         .collect::<Vec<_>>();
-      drop((core, registry));
-      for (plugin, function) in interceptors {
-         restart_budget(&ctx);
-         match function
-            .call::<_, Value<'_>>((value.clone(), argument.clone()))
-            .catch(&ctx)
-         {
-            Ok(result) if result.as_bool() == Some(false) => return Sent::Cancel,
-            Ok(result) => {
-               if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
-                  value = text;
-               }
-            },
-            Err(err) => log::error!("[{plugin}] onSend: {err}"),
-         }
-      }
+      drop(registry);
+      let Some(value) =
+         phoenix_runtime::js::messages::apply_send_hooks(&ctx, value, || Ok(argument))
+      else {
+         return Sent::Cancel;
+      };
       if value == text {
          Sent::Unchanged
       } else {
          Sent::Text(value)
       }
    })
+}
+
+/// Runs the plugin command `name` with its parsed input, returning the text it
+/// sends, or `None` when it sends nothing.
+fn run_command<'js>(
+   ctx: &Ctx<'js>,
+   argument: &Object<'js>,
+   name: &str,
+   parsed: Result<phoenix_runtime::js::commands::Parsed, String>,
+   plugin: &str,
+   execute: &Function<'js>,
+) -> Option<String> {
+   let args = match parsed {
+      Ok(parsed) => {
+         let filled = phoenix_runtime::js::commands::fill_context(ctx, argument, &parsed);
+         if let Err(err) = filled {
+            log::error!("[{plugin}] /{name}: {err}");
+            return None;
+         }
+         parsed.args
+      },
+      Err(why) => {
+         phoenix_runtime::toast(&format!("/{name}: {why}"));
+         return None;
+      },
+   };
+   let result = match execute
+      .call::<_, Value<'_>>((args, argument.clone()))
+      .catch(ctx)
+   {
+      Ok(result) => result,
+      Err(err) => {
+         log::error!("[{plugin}] /{name}: {err}");
+         return None;
+      },
+   };
+   if result.is_promise() {
+      return None;
+   }
+   let outgoing = match result.as_object() {
+      Some(object) if !result.is_string() => {
+         object.get::<_, Option<String>>("content").ok().flatten()
+      },
+      _ => result.as_string().and_then(|text| text.to_string().ok()),
+   };
+   outgoing.filter(|outgoing| !outgoing.is_empty())
 }
 
 /// Asks the `onEmojiPick` handlers about a press on custom emoji `id` in
@@ -202,7 +230,9 @@ pub fn patch_api<'js>(
       "onSend",
       Function::new(
          ctx.clone(),
-         move |ctx: Ctx<'js>, function: Function<'js>| on_send(&ctx, &name, function),
+         move |ctx: Ctx<'js>, function: Function<'js>, options: Opt<Value<'js>>| {
+            on_send(&ctx, &name, function, cancel_on_error(&options)?)
+         },
       )?,
    )?;
    let name = plugin.to_owned();
@@ -250,11 +280,16 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
                "commands.register({name, execute}) expected, with a name without spaces",
             ));
          };
+         let declared = phoenix_runtime::js::commands::declared(&ctx, &options)?;
          ctx.userdata::<Mobile<'js>>()
             .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
             .commands
             .borrow_mut()
-            .insert(name.clone(), (owner.clone(), execute.clone()));
+            .insert(name.clone(), Registered {
+               plugin: owner.clone(),
+               execute: execute.clone(),
+               declared,
+            });
          patches::commands::add_command(Command {
             name:        name.clone(),
             description: options
@@ -270,7 +305,7 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
                   let mut commands = registry.commands.borrow_mut();
                   if commands
                      .get(&name)
-                     .is_some_and(|(_, current)| *current == execute)
+                     .is_some_and(|current| current.execute == execute)
                   {
                      commands.remove(&name);
                      patches::commands::remove_command(&name);
@@ -302,6 +337,7 @@ fn on_send<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    function: Function<'js>,
+   required: bool,
 ) -> rquickjs::Result<Function<'js>> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -312,7 +348,7 @@ fn on_send<'js>(
    registry
       .interceptors
       .borrow_mut()
-      .push((id, plugin.to_owned(), function));
+      .push((id, plugin.to_owned(), function, required));
    patches::set_interceptors(registry.interceptors.borrow().len());
    drop(registry);
    remover(

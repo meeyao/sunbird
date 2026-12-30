@@ -14,7 +14,8 @@ use crate::{
    prop,
 };
 
-const MAGIC: i32 = -1_792_780_819;
+/// The word every worklet program starts with.
+pub const MAGIC: i32 = -1_792_780_819;
 const HEADER: usize = 2;
 const ENTRY: usize = 6;
 const SET: i32 = 8;
@@ -212,10 +213,11 @@ impl TryFrom<Vec<i32>> for Worklet {
          .get(1)
          .and_then(|count| usize::try_from(*count).ok())
          .ok_or(WorkletError::Truncated)?;
-      if words.len() < HEADER + count * ENTRY {
-         return Err(WorkletError::Truncated);
-      }
-      let channels = words[HEADER..HEADER + count * ENTRY]
+      let table = count
+         .checked_mul(ENTRY)
+         .and_then(|len| words.get(HEADER..)?.get(..len))
+         .ok_or(WorkletError::Truncated)?;
+      let channels = table
          .as_chunks::<ENTRY>()
          .0
          .iter()
@@ -227,6 +229,31 @@ impl TryFrom<Vec<i32>> for Worklet {
 }
 
 impl Worklet {
+   /// What follows the channel table, which only the host's driver reads.
+   fn descriptor(&self) -> &[i32] {
+      &self.words[HEADER + self.channels.len() * ENTRY..]
+   }
+
+   /// This program for the build that sent `live`. Builds add fields to the
+   /// descriptor, and the driver drops a program without them. `None` when more
+   /// than unset fields is new, since `live` then moves in a way of its own.
+   #[must_use]
+   pub fn for_build_of(&self, live: &Self) -> Option<Self> {
+      let mut known = self.descriptor().iter().peekable();
+      let only_unset = live
+         .descriptor()
+         .iter()
+         .all(|word| known.next_if_eq(&word).is_some() || matches!(word, 0 | -1));
+      if !only_unset || known.next().is_some() {
+         return None;
+      }
+      let table = self.words.len() - self.descriptor().len();
+      Some(Self {
+         words:    [&self.words[..table], live.descriptor()].concat(),
+         channels: self.channels.clone(),
+      })
+   }
+
    /// How many slots [`Self::bind`] uses.
    #[must_use]
    pub fn slot_count(&self) -> i32 {
@@ -337,5 +364,35 @@ impl Bound {
             }
          })
          .collect()
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_program_takes_the_descriptor_of_the_running_build() {
+      let program = |table: &[i32], descriptor: &[i32]| {
+         let count = i32::try_from(table.len() / ENTRY).unwrap();
+         Worklet::try_from([&[MAGIC, count], table, descriptor].concat()).unwrap()
+      };
+      let captured = program(&[1, 0, 42, 42, 42, 42, 8, 1, 43, 44, 45, 46], &[0, 5, -1]);
+      // Any other view of Discord's does, whatever it binds itself.
+      let live = |descriptor: &[i32]| program(&[8, 1, 7, 8, 9, 10], descriptor);
+
+      let bound = captured
+         .for_build_of(&live(&[0, 0, 5, -1, -1, 0]))
+         .unwrap()
+         .bind(100);
+      assert_eq!(bound.words, [
+         MAGIC, 2, 1, 0, 100, 100, 100, 100, 8, 1, 101, 102, 103, 104, 0, 0, 5, -1, -1, 0
+      ]);
+      assert!(captured.for_build_of(&live(&[0, 5, -1])).is_some());
+      // A field that is set, one that is gone, and one with another value.
+      assert!(captured.for_build_of(&live(&[0, 3, 5, -1])).is_none());
+      assert!(captured.for_build_of(&live(&[0, 5])).is_none());
+      assert!(captured.for_build_of(&live(&[0, 6, -1])).is_none());
+      assert!(Worklet::try_from(vec![MAGIC, i32::MAX]).is_err());
    }
 }

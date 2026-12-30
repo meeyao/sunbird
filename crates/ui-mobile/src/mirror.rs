@@ -39,9 +39,13 @@ pub struct Mirror {
    kids:         HashMap<i32, Vec<i32>>,
    parent:       HashMap<i32, i32>,
    ids:          HashMap<i32, String>,
-   /// Debug-only node kind & prop snapshots, populated only when `capture` is
-   /// enabled (e.g. when the remote debug shell is active or in unit tests).
    kinds:        HashMap<i32, ViewKind>,
+   /// Each image's URI from Discord's UI batches, which tells whose avatar it shows.
+   uris:         HashMap<i32, String>,
+   /// Each text node's text from Discord's UI batches.
+   texts:        HashMap<i32, String>,
+   /// Every prop of each node, kept only when `capture` is on (the debug
+   /// shell, or tests).
    props:        HashMap<i32, Props>,
    sheets:       HashSet<i32>,
    navigators:   Vec<i32>,
@@ -59,8 +63,8 @@ pub type Created<'ops> = HashMap<i32, (&'ops ViewKind, &'ops Props)>;
 
 impl Mirror {
    /// Applies `ops` and returns the nodes they created, plus the nodes they
-   /// deleted. When `capture` is true, also keeps each node's `ViewKind` and
-   /// full `Props` for live tree inspection.
+   /// deleted. When `capture` is true, also keeps each node's full `Props`
+   /// for live tree inspection.
    pub fn apply<'ops>(&mut self, ops: &'ops [Op], capture: bool) -> (Created<'ops>, Vec<i32>) {
       let mut created = HashMap::new();
       let mut deleted = Vec::new();
@@ -101,8 +105,9 @@ impl Mirror {
    }
 
    fn create(&mut self, id: i32, kind: &ViewKind, props: &Props, capture: bool) {
+      self.kinds.insert(id, kind.clone());
+      self.track_content(id, props);
       if capture {
-         self.kinds.insert(id, kind.clone());
          self.props.insert(id, props.clone());
       }
       let is_list = get_prop(props, FIRST).is_some();
@@ -134,6 +139,23 @@ impl Mirror {
       }
    }
 
+   fn track_content(&mut self, id: i32, props: &Props) {
+      let (values, key) = match self.kinds.get(&id) {
+         Some(ViewKind::Image) => (&mut self.uris, Prop::URI),
+         Some(ViewKind::Text) => (&mut self.texts, Prop::TEXT),
+         _ => return,
+      };
+      match get_prop(props, key) {
+         Some(Value::Str(value)) => {
+            values.insert(id, value.clone());
+         },
+         Some(_) => {
+            values.remove(&id);
+         },
+         None => {},
+      }
+   }
+
    fn update(&mut self, id: i32, props: &Props, capture: bool) {
       if capture {
          let stored = self.props.entry(id).or_default();
@@ -144,6 +166,7 @@ impl Mirror {
       if let Some(Value::I32(first)) = get_prop(props, FIRST) {
          self.firsts.insert(id, *first);
       }
+      self.track_content(id, props);
       match get_prop(props, Prop::ACCESSIBILITY_ID) {
          Some(Value::Str(aid)) => self.name(id, aid),
          Some(Value::Null) => {
@@ -177,6 +200,8 @@ impl Mirror {
       self.parent.remove(&id);
       self.ids.remove(&id);
       self.kinds.remove(&id);
+      self.uris.remove(&id);
+      self.texts.remove(&id);
       self.props.remove(&id);
       self.sheets.remove(&id);
       self.navigators.retain(|nav| *nav != id);
@@ -192,6 +217,13 @@ impl Mirror {
       self.kids(id).get(usize::try_from(offset).ok()?).copied()
    }
 
+   /// The list index of `row`, a child of the virtualized list `id`.
+   #[must_use]
+   pub fn row_index(&self, id: i32, row: i32) -> Option<i32> {
+      let at = self.kids(id).iter().position(|kid| *kid == row)?;
+      Some(i32::try_from(at).ok()? + self.firsts.get(&id).copied().unwrap_or(0))
+   }
+
    #[must_use]
    pub fn is_row_list(&self, id: i32) -> bool {
       self.list_on.contains_key(&id) || self.firsts.contains_key(&id)
@@ -200,6 +232,11 @@ impl Mirror {
    #[must_use]
    pub fn list_on(&self, id: i32) -> &[Value] {
       self.list_on.get(&id).map_or(&[], Vec::as_slice)
+   }
+
+   /// Every node on the screen, in no order.
+   pub fn nodes(&self) -> impl Iterator<Item = i32> {
+      self.kinds.keys().copied()
    }
 
    #[must_use]
@@ -243,6 +280,18 @@ impl Mirror {
    #[must_use]
    pub fn kind(&self, id: i32) -> Option<&ViewKind> {
       self.kinds.get(&id)
+   }
+
+   /// The URI image `id` was last given in Discord's UI batches.
+   #[must_use]
+   pub fn uri(&self, id: i32) -> Option<&str> {
+      self.uris.get(&id).map(String::as_str)
+   }
+
+   /// The last text Discord gave text node `id`.
+   #[must_use]
+   pub fn text(&self, id: i32) -> Option<&str> {
+      self.texts.get(&id).map(String::as_str)
    }
 
    #[must_use]
@@ -297,8 +346,19 @@ impl Mirror {
    /// passes `test`.
    #[must_use]
    pub fn find_down(&self, id: i32, test: &impl Fn(&str) -> bool, depth: usize) -> Option<i32> {
-      if self.accessibility_id(id).is_some_and(test) {
-         return Some(id);
+      self.search(id, depth, &|node| {
+         self
+            .accessibility_id(node)
+            .is_some_and(test)
+            .then_some(node)
+      })
+   }
+
+   /// The first answer `find` gives at or under `id`, depth first, at most
+   /// `depth` levels down.
+   pub fn search<T>(&self, id: i32, depth: usize, find: &impl Fn(i32) -> Option<T>) -> Option<T> {
+      if let Some(found) = find(id) {
+         return Some(found);
       }
       if depth == 0 {
          return None;
@@ -306,7 +366,7 @@ impl Mirror {
       self
          .kids(id)
          .iter()
-         .find_map(|kid| self.find_down(*kid, test, depth - 1))
+         .find_map(|kid| self.search(*kid, depth - 1, find))
    }
 
    /// The outermost live `Navigator` (not inside a sheet) that currently holds
@@ -360,6 +420,16 @@ impl Mirror {
          .map(|(input, text)| (*input, text.as_str()))
    }
 
+   /// The sole composer, when a press can be attributed to an input
+   /// unambiguously.
+   #[must_use]
+   pub fn sole_composer(&self) -> Option<(i32, &str)> {
+      let [(id, text)] = self.composer.as_slice() else {
+         return None;
+      };
+      Some((*id, text))
+   }
+
    #[must_use]
    pub fn is_composer(&self, id: i32) -> bool {
       self.composer.iter().any(|(input, _)| *input == id)
@@ -411,6 +481,24 @@ mod tests {
       inspect::TreeJson,
       prop,
    };
+
+   #[test]
+   fn a_press_needs_one_unchanged_composer() {
+      let mut mirror = Mirror::default();
+      let input = |id| {
+         Op::Create {
+            id,
+            kind: ViewKind::Input,
+            props: vec![(Prop::ACCESSIBILITY_ID, Value::Str("composer".to_owned()))],
+         }
+      };
+      mirror.apply(&[input(1)], true);
+      let pressed = mirror.sole_composer().unwrap().0;
+      mirror.apply(&[input(2)], true);
+      assert_eq!(mirror.sole_composer(), None);
+      mirror.apply(&[Op::Delete { ids: vec![1] }], true);
+      assert_ne!(mirror.sole_composer().unwrap().0, pressed);
+   }
 
    #[test]
    fn tracks_root_children_edits_and_deletes() {
@@ -488,6 +576,84 @@ mod tests {
       mirror.apply(&[Op::Delete { ids: vec![2] }], true);
       assert!(!mirror.exists(2));
       assert_eq!(mirror.composer(), None);
+   }
+
+   #[test]
+   fn keeps_image_uris_without_capture() {
+      let mut mirror = Mirror::default();
+      let image = |uri: &str| vec![(Prop::URI, Value::Str(uri.to_owned()))];
+      mirror.apply(
+         &[
+            Op::Create {
+               id:    1,
+               kind:  ViewKind::View,
+               props: image("view"),
+            },
+            Op::Create {
+               id:    2,
+               kind:  ViewKind::Image,
+               props: image("a"),
+            },
+            Op::Children {
+               id:  1,
+               ids: vec![2],
+            },
+         ],
+         false,
+      );
+      assert_eq!(mirror.uri(1), None);
+      assert_eq!(mirror.uri(2), Some("a"));
+      assert_eq!(mirror.props(2), None);
+      mirror.apply(
+         &[Op::Update {
+            id:    2,
+            props: image("b"),
+         }],
+         false,
+      );
+      assert_eq!(
+         mirror
+            .search(1, 1, &|node| mirror.uri(node).map(str::to_owned))
+            .as_deref(),
+         Some("b")
+      );
+      mirror.apply(&[Op::Delete { ids: vec![2] }], false);
+      assert_eq!(mirror.uri(2), None);
+   }
+
+   #[test]
+   fn keeps_text_without_capture() {
+      let mut mirror = Mirror::default();
+      let text = |text: &str| vec![(Prop::TEXT, Value::Str(text.to_owned()))];
+      mirror.apply(
+         &[Op::Create {
+            id:    1,
+            kind:  ViewKind::Text,
+            props: text("0:09"),
+         }],
+         false,
+      );
+      assert_eq!(mirror.text(1), Some("0:09"));
+      assert_eq!(mirror.props(1), None);
+      mirror.apply(
+         &[Op::Update {
+            id:    1,
+            props: text("0:10"),
+         }],
+         false,
+      );
+      assert_eq!(mirror.text(1), Some("0:10"));
+      mirror.apply(
+         &[Op::Update {
+            id:    1,
+            props: vec![(Prop::TEXT, Value::Null)],
+         }],
+         false,
+      );
+      assert_eq!(mirror.text(1), None);
+      mirror.apply(&[Op::Update { id: 1, props: text("again") }], false);
+      mirror.apply(&[Op::Delete { ids: vec![1] }], false);
+      assert_eq!(mirror.text(1), None);
    }
 
    #[test]

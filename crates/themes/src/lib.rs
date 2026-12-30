@@ -4,9 +4,17 @@
 //! mobile, and the theme catalog / Settings UI.
 
 pub mod aliases;
+pub mod archive;
 pub mod color;
 pub mod css;
+pub mod elements;
+pub mod icon_packs;
+pub mod icons;
+pub mod import;
 pub mod manifest;
+pub mod mobile;
+pub mod params;
+mod read;
 pub mod spec;
 pub mod store;
 
@@ -19,7 +27,13 @@ pub use css::{
    ThemeMeta,
    ThemeMode,
 };
+pub use icons::icon_name;
 pub use manifest::ThemeManifest;
+pub use params::{
+   Param,
+   ParamKind,
+   Picked,
+};
 pub use spec::{
    ResolvedPalette,
    ThemeSpec,
@@ -32,5 +46,6 @@ pub use store::{
    load_config,
    read_contained_theme,
    save_config,
+   theme_path,
    valid_theme_file,
 };

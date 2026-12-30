@@ -1,6 +1,6 @@
 //! Keyboard shortcuts in Discord's main window for Desktop Phoenix.
 //!
-//! Pressing `Ctrl+Shift+C` while Discord Phoenix is focused opens the Sunbird
+//! Pressing `Ctrl+Shift+X` while Discord Phoenix is focused opens the Sunbird
 //! `DevTools` / Runtime Console without a global hotkey that would steal it
 //! from browsers or editors, and plugin shortcuts (`phoenix.ui.addShortcut`)
 //! come the same way.
@@ -14,6 +14,7 @@ use std::{
    ptr,
    sync::atomic::{
       AtomicBool,
+      AtomicIsize,
       Ordering,
    },
    thread,
@@ -22,7 +23,9 @@ use std::{
 
 const WM_NULL: u32 = 0x0000;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WH_GETMESSAGE: i32 = 3;
 const HC_ACTION: i32 = 0;
 /// The message is leaving the queue, so each key press is seen once.
@@ -35,8 +38,15 @@ const VK_LCONTROL: i32 = 0xA2;
 const VK_RCONTROL: i32 = 0xA3;
 const VK_LMENU: i32 = 0xA4;
 const VK_RMENU: i32 = 0xA5;
+const VK_F1: usize = 0x70;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct Point {
+   x: i32,
+   y: i32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -54,6 +64,7 @@ struct Msg {
    message: u32,
    wparam:  usize,
    lparam:  isize,
+   time:    u32,
 }
 
 type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
@@ -65,6 +76,10 @@ unsafe extern "system" {
    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
    fn GetClassNameW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+   fn GetCursorPos(pt: *mut Point) -> i32;
+   fn ScreenToClient(hwnd: *mut c_void, pt: *mut Point) -> i32;
+   fn IsWindow(hwnd: *mut c_void) -> i32;
+   fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
    fn GetKeyState(vk: i32) -> i16;
    fn SetWindowsHookExW(id: i32, proc: HookProc, module: *mut c_void, thread: u32) -> *mut c_void;
    fn CallNextHookEx(hook: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
@@ -81,7 +96,13 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
       // which the hook may rewrite before the thread dispatches it.
       let msg = unsafe { &mut *(lparam as *mut Msg) };
-      if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
+      let global = matches!(
+         msg.message,
+         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+      ) && crate::global_keys::window_key(msg.message, msg.wparam, msg.time);
+      if global
+         || (matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam))
+      {
          // Taken: Discord gets nothing to dispatch.
          msg.message = WM_NULL;
       }
@@ -90,8 +111,13 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Whether a key press is Sunbird's: `Ctrl+Shift+C`, or a plugin's shortcut.
+/// Whether a key press is Sunbird's: `Ctrl+Shift+X`, a plugin's shortcut, or F1
+/// while the `no-f1` tweak holds it.
 fn take_key(wparam: usize, lparam: isize) -> bool {
+   // Repeats too, or holding F1 reaches Discord after the first press.
+   if wparam == VK_F1 && crate::f1_taken() {
+      return true;
+   }
    let repeat = (lparam & 0x4000_0000) != 0;
    // Virtual key codes for letters and digits are their ASCII.
    let Ok(key) = u8::try_from(wparam) else {
@@ -104,7 +130,7 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
    let down = |vk| unsafe { GetKeyState(vk) } < 0;
    // AltGr arrives as a synthetic left Ctrl plus right Alt, so on layouts with
    // AltGr characters it would otherwise read as a Ctrl+Alt shortcut.
-   if down(VK_LCONTROL) && down(VK_RMENU) && !down(VK_RCONTROL) && !down(VK_LMENU) {
+   if alt_gr_down() {
       return false;
    }
    let shortcut = crate::Shortcut {
@@ -113,11 +139,18 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
       shift: down(VK_SHIFT),
       alt: down(VK_MENU),
    };
-   if key == b'C' && shortcut.ctrl && shortcut.shift && !shortcut.alt {
+   if key == b'X' && shortcut.ctrl && shortcut.shift && !shortcut.alt {
       crate::open_devtools();
       return true;
    }
    (shortcut.ctrl || shortcut.alt) && crate::take_shortcut(shortcut)
+}
+
+#[must_use]
+pub fn alt_gr_down() -> bool {
+   // SAFETY: reads the calling window thread's keyboard state.
+   let down = |vk| unsafe { GetKeyState(vk) } < 0;
+   down(VK_LCONTROL) && down(VK_RMENU) && !down(VK_RCONTROL) && !down(VK_LMENU)
 }
 
 struct FindCtx {
@@ -170,6 +203,72 @@ fn find_discord_hwnd() -> *mut c_void {
    }
 }
 
+/// Discord's main window, kept once found: a drag reads the pointer every
+/// frame, and walking every top-level window of the desktop each time would
+/// be the whole cost of it.
+fn discord_hwnd() -> *mut c_void {
+   static FOUND: AtomicIsize = AtomicIsize::new(0);
+   let cached = FOUND.load(Ordering::Relaxed) as *mut c_void;
+   // SAFETY: a liveness query on a handle this process found itself, which
+   // answers false once that window has been destroyed.
+   if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
+      return cached;
+   }
+   let found = find_discord_hwnd();
+   FOUND.store(found as isize, Ordering::Relaxed);
+   found
+}
+
+/// Discord's own window in the points GPUI lays out in, and how many of the
+/// window's pixels one point is, so a reading in OS pixels can be taken to
+/// the units an overlay is placed in.
+#[expect(
+   clippy::cast_precision_loss,
+   reason = "window pixels stay far inside what f32 counts exactly"
+)]
+pub fn window_metrics() -> Option<((f32, f32), f32)> {
+   let hwnd = discord_hwnd();
+   if hwnd.is_null() {
+      return None;
+   }
+   let mut rect = Rect {
+      left:   0,
+      top:    0,
+      right:  0,
+      bottom: 0,
+   };
+   // SAFETY: Win32 queries on a window handle checked live, writing only
+   // into `rect`.
+   let dpi = unsafe {
+      if GetClientRect(hwnd, &raw mut rect) == 0 {
+         return None;
+      }
+      GetDpiForWindow(hwnd)
+   };
+   // A window off every monitor answers 0, and 96 is one pixel per point.
+   let scale = if dpi == 0 { 1.0 } else { f32::from(u16::try_from(dpi).ok()?) / 96.0 };
+   let size = (
+      (rect.right - rect.left) as f32 / scale,
+      (rect.bottom - rect.top) as f32 / scale,
+   );
+   (size.0 > 0.0 && size.1 > 0.0).then_some((size, scale))
+}
+
+/// The pointer from the top left corner of Discord's main window, in points.
+#[expect(
+   clippy::cast_precision_loss,
+   reason = "screen pixels stay far inside what f32 counts exactly"
+)]
+pub fn pointer() -> Option<(f32, f32)> {
+   let (_, scale) = window_metrics()?;
+   let mut at = Point { x: 0, y: 0 };
+   // SAFETY: Win32 queries writing only into `at`, on a window handle
+   // `window_metrics` just read.
+   let read =
+      unsafe { GetCursorPos(&raw mut at) != 0 && ScreenToClient(discord_hwnd(), &raw mut at) != 0 };
+   read.then_some((at.x as f32 / scale, at.y as f32 / scale))
+}
+
 /// Hooks the thread that owns Discord's main window, once it exists.
 fn hook_window_thread() -> bool {
    let found = find_discord_hwnd();
@@ -183,13 +282,13 @@ fn hook_window_thread() -> bool {
       thread != 0 && !SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread).is_null()
    };
    if hooked {
-      log::info!("devtools: Ctrl+Shift+C and plugin shortcuts hooked on Discord's window thread");
+      log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
    }
    hooked
 }
 
 /// Starts a background watcher that hooks Discord's main window thread as
-/// soon as GPUI opens the window, so `Ctrl+Shift+C` works right away.
+/// soon as GPUI opens the window, so `Ctrl+Shift+X` works right away.
 pub fn start_window_hook() {
    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
       return;
@@ -207,6 +306,6 @@ pub fn start_window_hook() {
             }
             thread::sleep(Duration::from_millis(250));
          }
-         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+C stays off");
+         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+X stays off");
       });
 }

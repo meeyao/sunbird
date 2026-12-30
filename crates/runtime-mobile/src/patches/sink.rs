@@ -22,7 +22,10 @@ use phoenix_ui_mobile::{
    decode,
    encode,
    get_prop,
-   mirror::Created,
+   mirror::{
+      Created,
+      Mirror,
+   },
    prop,
    set_prop,
 };
@@ -42,9 +45,19 @@ use crate::{
       PAGE,
       Patches,
       ROOT_ID,
+      SCREEN_GONE,
+      Slot,
+      SlotKind,
       aids,
+      colors,
+      held::overlay,
       patches,
-      profile::profile_user,
+      profile::{
+         avatar_user_in_mirror,
+         profile_avatar,
+         profile_user,
+         profile_user_in_mirror,
+      },
       props::apply_prop_patch,
       targets::Target,
       tints::recolored,
@@ -160,6 +173,12 @@ pub struct PatchSink;
 
 impl Sink for PatchSink {
    fn ops(&self, batch: &[u8]) -> Action {
+      if SCREEN_GONE.swap(false, Ordering::AcqRel) {
+         ROOT_ID.store(0, Ordering::Release);
+         // Under the UI lock, so no batch of the old screen adds one after.
+         crate::icons::forget_shown();
+         patches().forget_screen();
+      }
       let active = ACTIVE.load(Ordering::Acquire);
       let debug = phoenix_runtime::remote::enabled();
       let has_badge_uri = memmem::find(batch, b"/badge-icons/phx_u_").is_some();
@@ -180,7 +199,7 @@ impl Sink for PatchSink {
       let mut ops = match decode(batch) {
          Ok(ops) => ops,
          Err(err) => {
-            log::warn!("patches: undecodable batch: {err}");
+            crate::bridge::undecodable("patches", &err);
             return Action::Pass;
          },
       };
@@ -193,13 +212,17 @@ impl Sink for PatchSink {
       if debug {
          crate::debug::record_ops(&ops);
       }
+      // Unwrap badge markers before tracking too, so NodeInfo.uri reads the
+      // same decoded target with and without active patches.
+      let badge = has_badge_uri && unwrap_badge_uris(&mut ops);
       let root = ROOT_ID.load(Ordering::Acquire);
       if !active && (debug || root == 0 || memmem::find(batch, &root.to_le_bytes()).is_some()) {
          track(&ops, debug);
       }
       let restored = restore_originals(&mut ops)
-         | (has_badge_uri && unwrap_badge_uris(&mut ops))
-         | (no_haptics && phoenix_ui_mobile::strip_haptic_props(&mut ops));
+         | badge
+         | (no_haptics && phoenix_ui_mobile::strip_haptic_props(&mut ops))
+         | colors::apply(&mut ops);
       let rewritten = if active {
          patches().rewrite(ops, restored)
       } else {
@@ -225,33 +248,50 @@ impl Sink for PatchSink {
 }
 
 impl Patches {
+   /// Android reuses node IDs after Back closes the activity. Retire the slots
+   /// without running plugin rewrites or sending ops to views that are gone.
+   pub(super) fn forget_screen(&mut self) {
+      let ids = self.mirror.nodes().collect::<Vec<_>>();
+      self.mirror = Mirror::default();
+      drop(self.drop_deleted(&ids));
+      self.holds.clear();
+      self.confirmations.clear();
+      self.delete_pressed = None;
+      self.seen = super::Seen::default();
+      self.channel = None;
+      self.texts.clear();
+      self.resent.clear();
+      self.late.clear();
+      self.composer_width = None;
+      self.raised = None;
+   }
+
    /// Mirrors `ops` and splices plugin nodes in. `None` leaves the batch as
    /// it was.
-   fn rewrite(&mut self, ops: Vec<Op>, restored: bool) -> Option<Vec<Op>> {
+   pub(super) fn rewrite(&mut self, ops: Vec<Op>, restored: bool) -> Option<Vec<Op>> {
       let mut mine = Vec::new();
       let mut touched = HashSet::new();
       let mut patch_ops: HashMap<i32, (Props, Vec<String>)> = HashMap::new();
       let mut list_updates: HashSet<i32> = HashSet::new();
-      let extra_deletes;
+      // Read before the mirror takes the new ids.
+      let renaming = self.renamed(&ops);
+      let mut extra_deletes;
       {
          let (created, deleted) = self.mirror.apply(&ops, phoenix_runtime::remote::enabled());
          if let Some(found) = self.mirror.root() {
             ROOT_ID.store(found, Ordering::Release);
             self.note_root_ready();
          }
-         extra_deletes = self.drop_deleted(&deleted);
+         let renamed;
+         (extra_deletes, renamed) = self.forget(&deleted, renaming, &created, &mut touched);
          self.track_texts(&ops, &created, &deleted);
-
-         let mut named = created
-            .keys()
-            .copied()
-            .filter(|id| self.mirror.accessibility_id(*id).is_some())
-            .collect::<Vec<_>>();
-         named.sort_unstable();
+         let named = self.named(&created, renamed);
 
          let skip_action_placement =
             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
          self.notify_watchers(&named);
+         self.answer_delete(&named, &mut patch_ops);
+         self.quiet_reply(&ops);
          self.learn(&named, &ops, &created);
          self.anchor(
             named,
@@ -260,6 +300,8 @@ impl Patches {
             &mut mine,
             &mut touched,
          );
+         extra_deletes.extend(self.replace_names(&ops, &mut mine, &mut touched));
+         extra_deletes.extend(self.settle_textless(&ops, &mut mine, &mut touched));
       }
 
       let composer_slash = self
@@ -274,7 +316,7 @@ impl Patches {
          self.suggest(&mut extra);
       }
 
-      let hidden_ops = self.reconcile_hidden();
+      let settled = self.refresh_hidden();
       let slot_parents = self
          .slots
          .iter()
@@ -283,7 +325,7 @@ impl Patches {
       if touched.is_empty()
          && extra_deletes.is_empty()
          && extra.is_empty()
-         && hidden_ops.is_empty()
+         && settled.is_empty()
          && patch_ops.is_empty()
          && list_updates.is_empty()
          && !restored
@@ -316,7 +358,12 @@ impl Patches {
             ids: self.merged(parent),
          });
       }
-      out.extend(hidden_ops);
+      if !splice.extra_deletes.is_empty() {
+         out.push(Op::Delete {
+            ids: splice.extra_deletes,
+         });
+      }
+      out.extend(settled);
       out.extend(extra);
       for pager in splice.left {
          out.extend(self.leave_tab(pager, None));
@@ -371,7 +418,14 @@ impl Patches {
             self.suggestions.scroll = Some(*id);
          }
          if aid == aids::PROFILE_TAB_PAGES {
-            self.seen.profile_user = profile_user(ops);
+            self.seen.profile_user =
+               profile_user(ops).or_else(|| profile_user_in_mirror(&self.mirror, *id));
+         } else if aid == aids::AVATAR
+            && self.seen.profile_user.is_none()
+            && profile_avatar(&self.mirror, *id) == Some(*id)
+         {
+            // The profile's avatar came after its tab pages.
+            self.seen.profile_user = avatar_user_in_mirror(&self.mirror, *id);
          }
       }
       if self.suggestions.scroll.is_some() {
@@ -394,7 +448,7 @@ impl Patches {
             .unwrap_or_default()
             .to_owned();
          for target in Target::ALL {
-            if skip_action_placement && target == Target::Action {
+            if skip_action_placement && matches!(target, Target::Action | Target::ActionTop) {
                continue;
             }
             if !target.matches(&aid) {
@@ -412,6 +466,126 @@ impl Patches {
             }
          }
       }
+      for (id, (kind, _)) in created {
+         if **kind == ViewKind::Sheet {
+            for target in [Target::ChannelAction, Target::ChannelActionTop] {
+               self.anchors.entry(target).or_default().insert(*id);
+               if let Some(parent) = self.place(target, *id, mine) {
+                  touched.insert(parent);
+               }
+            }
+         }
+      }
+   }
+
+   /// Nodes `ops` give another accessibility id or take theirs from, as a
+   /// list does when it reuses a row for another item.
+   fn renamed(&self, ops: &[Op]) -> Vec<i32> {
+      ops.iter()
+         .filter_map(|op| {
+            let Op::Update { id, props } = op else {
+               return None;
+            };
+            let was = self.mirror.accessibility_id(*id);
+            match get_prop(props, Prop::ACCESSIBILITY_ID)? {
+               Value::Str(aid) => (was != Some(aid.as_str())).then_some(*id),
+               Value::Null => was.is_some().then_some(*id),
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
+   /// The nodes `created` or `renamed` that have an accessibility id.
+   fn named(&self, created: &Created<'_>, renamed: Vec<i32>) -> Vec<i32> {
+      let mut named = created
+         .keys()
+         .copied()
+         .chain(renamed)
+         .filter(|id| self.mirror.accessibility_id(*id).is_some())
+         .collect::<Vec<_>>();
+      named.sort_unstable();
+      named.dedup();
+      named
+   }
+
+   /// Forgets what went with `deleted` nodes and with `renamed` ones still on
+   /// screen, which are anchored anew. Returns the plugin nodes to delete and
+   /// those renamed nodes.
+   fn forget(
+      &mut self,
+      deleted: &[i32],
+      renamed: Vec<i32>,
+      created: &Created<'_>,
+      touched: &mut HashSet<i32>,
+   ) -> (Vec<i32>, Vec<i32>) {
+      let (mut orphans, parents) = self.drop_deleted(deleted);
+      touched.extend(parents);
+      self.drop_held(deleted);
+      // A replacement modal may reuse the hidden one's id.
+      self.confirmations
+         .retain(|_, q| !deleted.contains(&q.modal) && !created.contains_key(&q.modal));
+      let renamed = renamed
+         .into_iter()
+         .filter(|id| !created.contains_key(id) && self.mirror.exists(*id))
+         .collect::<Vec<_>>();
+      let (gone, parents) = self.drop_anchors(&renamed);
+      orphans.extend(gone);
+      touched.extend(parents);
+      (orphans, renamed)
+   }
+
+   /// Moves member decorations to where their name went once `ops` moved
+   /// it, as a styled name does when it loads, and opens the ones whose name
+   /// only now shows, like a profile's under an avatar from a later batch.
+   /// Returns the plugin nodes to delete.
+   fn replace_names(
+      &mut self,
+      ops: &[Op],
+      mine: &mut Vec<Op>,
+      touched: &mut HashSet<i32>,
+   ) -> Vec<i32> {
+      let moved = ops
+         .iter()
+         .any(|op| matches!(op, Op::Children { .. } | Op::ChildEdits { .. }));
+      if !moved
+         || !self
+            .contributions
+            .iter()
+            .any(|contribution| contribution.target == Target::Member)
+      {
+         return Vec::new();
+      }
+      let mut orphans = Vec::new();
+      for target in [Target::Member, Target::ProfileName] {
+         let anchors = self
+            .anchors
+            .get(&target)
+            .map_or_else(Vec::new, |anchors| anchors.iter().copied().collect());
+         for anchor in anchors {
+            let Some(next) = self
+               .mirror
+               .accessibility_id(anchor)
+               .and_then(|aid| target.place(&self.mirror, anchor, aid, &self.seen))
+            else {
+               continue;
+            };
+            let at = |slot: &Slot| slot.kind == SlotKind::Target(target) && slot.anchor == anchor;
+            match self.slots.iter().find(|slot| at(slot)) {
+               Some(slot) if slot.parent == next.parent => continue,
+               Some(_) => {
+                  let (gone, parents) = self.retire(at);
+                  orphans.extend(gone);
+                  touched.extend(parents);
+               },
+               None => {},
+            }
+            if let Some(parent) = self.place(target, anchor, mine) {
+               touched.insert(parent);
+            }
+         }
+      }
+      orphans
    }
 
    fn rewrites(&self, ops: &[Op], slot_parents: &HashSet<i32>) -> bool {
@@ -437,9 +611,30 @@ impl Patches {
             matches!(op, Op::Create { id, props, .. } | Op::Update { id, props }
                if self.patched_lists.contains_key(id) && get_prop(props, Prop::ON).is_some())
          });
-      unhides_hidden || updates_list_on || rewrites_children || recolors || tabbed
+      let switches_expressions = ops.iter().any(|op| {
+         matches!(op, Op::Update { props, .. }
+            if get_prop(props, prop!("accessibilitySelected")).is_some())
+      }) && self
+         .slots
+         .iter()
+         .any(|slot| slot.kind == SlotKind::Target(Target::GifPicker));
+      let held = self.holds_anything()
+         && ops.iter().any(
+            |op| matches!(op, Op::Update { id, props } if self.held_over(*id, props).is_some()),
+         );
+      unhides_hidden
+         || held
+         || updates_list_on
+         || rewrites_children
+         || recolors
+         || tabbed
+         || switches_expressions
    }
 
+   #[expect(
+      clippy::too_many_lines,
+      reason = "one arm per kind of op the rewriter changes, read top to bottom"
+   )]
    fn splice(&self, op: Op, splice: &mut Splice, out: &mut Vec<Op>) {
       match op {
          Op::Create {
@@ -520,9 +715,14 @@ impl Patches {
             });
             splice.touched.remove(&id);
          },
-         Op::Delete { mut ids } if !splice.extra_deletes.is_empty() => {
-            ids.append(&mut splice.extra_deletes);
-            out.push(Op::Delete { ids });
+         Op::Update { id, mut props }
+            if let Some(held) = self
+               .holds_anything()
+               .then(|| self.held_over(id, &props))
+               .flatten() =>
+         {
+            overlay(&mut props, &held);
+            out.push(Op::Update { id, props });
          },
          Op::Create { id, kind, props } if let Some(color) = self.tint_of(id) => {
             out.push(Op::Create {

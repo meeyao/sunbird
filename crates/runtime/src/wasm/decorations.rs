@@ -6,7 +6,7 @@ use std::sync::{
    Mutex,
    Weak,
    atomic::{
-      AtomicU64,
+      AtomicU32,
       AtomicUsize,
       Ordering,
    },
@@ -20,11 +20,16 @@ use crate::{
    Piece,
    Rendered,
    WasmDecorator,
+   permissions::Permissions,
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
+      imports::refusal,
       lock,
-      session::Session,
+      session::{
+         Busy,
+         Session,
+      },
    },
 };
 
@@ -37,7 +42,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static COUNTS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -49,6 +54,16 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ChannelEnd => 5,
       Decoration::ServerTooltip => 6,
       Decoration::ProfileSection => 7,
+      Decoration::MessageContentMarkup => 8,
+      Decoration::MessageText => 9,
+      Decoration::MessageEdits => 10,
+      Decoration::MessageRow => 11,
+      Decoration::MessageToolbar => 12,
+      Decoration::MessageMedia => 13,
+      Decoration::MessageMark => 14,
+      Decoration::ComposerCount => 15,
+      Decoration::TimeoutTooltip => 16,
+      Decoration::MessageReactions => 17,
    }
 }
 
@@ -58,12 +73,22 @@ const fn slot(decoration: Decoration) -> usize {
 pub fn named(name: &str) -> Option<Decoration> {
    Some(match name {
       "message-content" => Decoration::MessageContent,
+      "message-content-markup" => Decoration::MessageContentMarkup,
       "message-header" => Decoration::MessageHeader,
+      "message-mark" => Decoration::MessageMark,
+      "timeout-tooltip" => Decoration::TimeoutTooltip,
+      "message-text" => Decoration::MessageText,
       "member-name" => Decoration::MemberName,
       "author-name" => Decoration::AuthorName,
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "message-edits" => Decoration::MessageEdits,
+      "message-row" => Decoration::MessageRow,
+      "message-toolbar" => Decoration::MessageToolbar,
+      "message-media" => Decoration::MessageMedia,
+      "composer-count" => Decoration::ComposerCount,
+      "message-reactions" => Decoration::MessageReactions,
       _ => return None,
    })
 }
@@ -89,8 +114,15 @@ impl Guest {
       priority: i32,
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1);
-      let id = NEXT.fetch_add(1, Ordering::Relaxed);
+      static NEXT: AtomicU32 = AtomicU32::new(1);
+      if let Some(platform) = crate::platform() {
+         platform.supports_decoration(decoration).map_err(refusal)?;
+      }
+      // GPUI packs the registration and piece into a single listener pointer.
+      let id = NEXT
+         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+         .map_err(|_| ui::UiError::Failed)?;
+      let id = u64::from(id);
       let decorator = WasmDecorator {
          id,
          plugin: self.plugin.name.clone(),
@@ -135,32 +167,94 @@ pub fn active(decoration: Decoration) -> bool {
    COUNTS[slot(decoration)].load(Ordering::Acquire) > 0
 }
 
+/// How often [`render`] asks a decorator whose plugin was busy, each ask
+/// waiting on the plugin as long as a blocking hook does.
+const BUSY_TRIES: usize = 8;
+
+/// What `ask` gives for each of `decorators`. One that is busy is asked again
+/// once the others were, [`BUSY_TRIES`] times at most, since what a row
+/// draws is kept and a decorator that was skipped would stay undrawn on it.
+/// What they give keeps the order of `decorators`, whichever was busy.
+fn settle<T>(decorators: Vec<u64>, mut ask: impl FnMut(u64) -> Result<Option<T>, Busy>) -> Vec<T> {
+   let mut answers = decorators
+      .into_iter()
+      .map(|decorator| (decorator, Err(Busy)))
+      .collect::<Vec<_>>();
+   for _ in 0..BUSY_TRIES {
+      let mut busy = false;
+      for (decorator, answer) in &mut answers {
+         if answer.is_err() {
+            *answer = ask(*decorator);
+            busy |= answer.is_err();
+         }
+      }
+      if !busy {
+         break;
+      }
+   }
+   answers
+      .into_iter()
+      .filter_map(|(_, answer)| answer.ok().flatten())
+      .collect()
+}
+
 /// What each plugin decorating at `decoration` draws for `id`, by priority.
+/// Blocks on each plugin, and on a busy one more than once.
 #[must_use]
-#[expect(
-   clippy::needless_collect,
-   reason = "plugins may register or drop decorators, so the lock goes before calling them"
-)]
 pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
+   // Plugins may register or drop decorators, so the lock goes before calling them.
    let decorators = lock(&REGISTRATIONS)
       .iter()
       .filter(|registration| registration.decorator.decoration == decoration)
       .map(|registration| registration.decorator.id)
       .collect::<Vec<_>>();
-   let mut drawn = decorators
-      .into_iter()
-      .filter_map(|decorator| render_one(decorator, id))
-      .collect::<Vec<_>>();
+   let mut drawn = settle(decorators, |decorator| render_one(decorator, id));
    drawn.sort_by_key(|rendered| rendered.priority);
    drawn
 }
 
-/// What `decorator` draws for `id`, or `None` when it draws nothing or its
-/// plugin is busy, stopped or trapped. Plugins may register or drop
-/// decorators, so the lock goes before calling them.
+/// The session and plugin tag of `decorator`, while it is registered.
+pub(crate) fn owner(decorator: u64) -> Option<(Weak<Session>, u32)> {
+   lock(&REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.decorator.id == decorator)
+      .map(|registration| (registration.session.clone(), registration.tag))
+}
+
+/// Non-blocking variant of [`render`]: returns `None` if any active decorator's
+/// plugin store is currently busy so the caller can fall back to a worker.
 #[must_use]
-pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   if !active(decoration) {
+      return Some(Vec::new());
+   }
+   let decorators = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == decoration)
+      .map(|registration| registration.decorator.id)
+      .collect::<Vec<_>>();
+   let mut drawn = Vec::new();
+   for decorator in decorators {
+      if let Some(rendered) = render_one_with(decorator, id, false).ok()? {
+         drawn.push(rendered);
+      }
+   }
+   drawn.sort_by_key(|rendered| rendered.priority);
+   Some(drawn)
+}
+
+/// What `decorator` draws for `id`, or [`Busy`] when another step held its
+/// store too long.
+///
+/// `None` when it draws nothing or its plugin is gone, stopped or trapped.
+/// Plugins may register or drop decorators, so the lock goes before calling
+/// them.
+pub fn render_one(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
+   render_one_with(decorator, id, true)
+}
+
+fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendered>, Busy> {
+   let Some((session, tag, priority, decoration)) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -168,44 +262,160 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.decorator.decoration,
          )
-      })?;
-   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
-      match exports.ui.as_ref() {
-         Some(handler) => handler.call_render(accessor, tag, id).await,
-         None => Ok(None),
-      }
-   })??;
+      })
+   else {
+      return Ok(None);
+   };
+   let Some(session) = session.upgrade() else {
+      return Ok(None);
+   };
+   let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
+                     exports: &crate::wasm::Exports| match exports.ui.as_ref() {
+      Some(handler) => handler.call_render(accessor, tag, id).await,
+      None => Ok(None),
+   };
+   let Some(Some(rendered)) =
+      session.blocking_or_busy(wait, format_args!("render {decoration:?}"), call)?
+   else {
+      return Ok(None);
+   };
    let pieces = rendered
       .pieces
       .into_iter()
-      .map(|piece| {
+      .zip(0_u32..)
+      .map(|(piece, index)| {
          Piece {
+            index,
             text:  piece.text,
             color: piece.color,
-            icons: piece.icons.into_iter().map(Glyph::from).collect(),
+            icons: piece
+               .icons
+               .into_iter()
+               .map(|icon| glyph(icon, &session.shared.permissions))
+               .collect(),
          }
       })
-      .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
+      .filter(|piece| {
+         !piece.text.is_empty()
+            || !piece.icons.is_empty()
+            || (decoration == Decoration::MessageText && piece.color.is_some())
+      })
       .collect::<Vec<_>>();
-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   // Answering at all is what hides a toolbar's buttons and grays pictures.
+   let draws = !pieces.is_empty()
+      || rendered.tint.is_some()
+      || matches!(
+         decoration,
+         Decoration::MessageToolbar | Decoration::MessageMedia
+      );
+   Ok(draws.then_some(Rendered {
       priority,
       pieces,
       tint: rendered.tint,
-   })
+      decorator,
+   }))
 }
 
-impl From<ui::Glyph> for Glyph {
-   fn from(glyph: ui::Glyph) -> Self {
-      let (frames, frame_ms) = match glyph.art {
-         ui::GlyphArt::Svg(svg) => (vec![svg], 100),
-         ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
+/// `icon` for the platform, without a `uri` the plugin has no grant for.
+fn glyph(icon: ui::Glyph, permissions: &Permissions) -> Glyph {
+   let (frames, frame_ms) = match icon.art {
+      ui::GlyphArt::Svg(svg) => (vec![svg], 100),
+      ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
+   };
+   Glyph {
+      frames,
+      frame_ms,
+      color: icon.color,
+      uri: icon.uri.filter(|uri| permissions.image(uri)),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use std::collections::BTreeSet;
+
+   use super::*;
+   use crate::permissions::Permission;
+
+   #[test]
+   fn an_icon_loads_only_what_its_plugin_has_a_grant_for() {
+      let uri = |uri: &str, permissions: &Permissions| {
+         let icon = ui::Glyph {
+            art:   ui::GlyphArt::Svg("<svg/>".to_owned()),
+            color: None,
+            uri:   Some(uri.to_owned()),
+         };
+         let drawn = glyph(icon, permissions);
+         assert_eq!(drawn.frames, ["<svg/>"], "the shape stays");
+         drawn.uri
       };
-      Self {
-         frames,
-         frame_ms,
-         color: glyph.color,
-         uri: glyph.uri,
+      let none = Permissions::Declared(BTreeSet::new());
+      let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+      let foreign = "https://example.org/icon.png";
+
+      assert_eq!(uri(foreign, &none), None);
+      assert_eq!(uri(foreign, &http).as_deref(), Some(foreign));
+      let relative = "//example.org/icon.png";
+      assert_eq!(uri(relative, &none), None);
+      assert_eq!(uri(relative, &http).as_deref(), Some(relative));
+      for own in [
+         "//cdn.discordapp.com/emojis/1.webp",
+         "res://ic_mana_check",
+         "data:image/png;base64,AAAA",
+         "https://cdn.discordapp.com/emojis/1.webp",
+      ] {
+         assert_eq!(uri(own, &none).as_deref(), Some(own));
       }
+   }
+
+   #[test]
+   fn a_busy_decorator_is_asked_again() {
+      let mut asks = Vec::new();
+      let drawn = settle(vec![1, 2, 3], |decorator| {
+         asks.push(decorator);
+         let asked = asks.iter().filter(|asked| **asked == decorator).count();
+         match decorator {
+            // Busy for its first two asks.
+            1 if asked < 3 => Err(Busy),
+            // Draws nothing.
+            2 => Ok(None),
+            _ => Ok(Some(decorator)),
+         }
+      });
+      assert_eq!(drawn, [1, 3], "the busy one draws in its place once its plugin is free");
+      assert_eq!(asks, [1, 2, 3, 1, 1], "only the busy one is asked again");
+   }
+
+   #[test]
+   fn drawings_keep_the_order_of_their_decorators() {
+      // How many asks each decorator is busy for.
+      for busy in [[0, 0, 0], [2, 1, 0], [1, 0, 2], [0, 3, 1]] {
+         let mut left = busy;
+         let drawn = settle(vec![0, 1, 2], |decorator| {
+            let left = &mut left[usize::try_from(decorator).expect("an index")];
+            if *left > 0 {
+               *left -= 1;
+               return Err(Busy);
+            }
+            Ok(Some(decorator))
+         });
+         assert_eq!(drawn, [0, 1, 2], "busy for {busy:?}");
+      }
+   }
+
+   #[test]
+   fn a_decorator_that_stays_busy_is_given_up() {
+      let mut asks = 0;
+      let drawn = settle(vec![1, 2], |decorator| {
+         if decorator == 1 {
+            asks += 1;
+            return Err(Busy);
+         }
+         Ok(Some(decorator))
+      });
+      assert_eq!(drawn, [2]);
+      assert_eq!(asks, BUSY_TRIES);
    }
 }

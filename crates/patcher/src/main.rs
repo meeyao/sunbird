@@ -5,8 +5,9 @@
 //!
 //! Writes the signed splits to `<dir>`, for `adb install-multiple <dir>/*.apk`.
 //! With `--merge`, `--out` names one APK merged from the splits instead, which
-//! `--package` and `--label` install next to Discord. Without `--loader` only
-//! the access patches go in.
+//! `--package` and `--label` install next to Discord and `--icon` gives a PNG
+//! as its launcher icon. Without `--loader` only the access patches go in, and
+//! `--stock` leaves those out too: Discord as it ships, merged and signed.
 //!
 //! `patcher --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>`
 //! replaces the loader in an APK this patcher merged, such as the one installed
@@ -44,6 +45,8 @@ use patcher::{
    Apk,
    Bundled,
    Frida,
+   Gate,
+   Icon,
    LOADER,
    Library,
    PackageName,
@@ -52,11 +55,11 @@ use patcher::{
 };
 
 const USAGE: &str = "usage: patcher --out <dir or file.apk> [--merge [--package <name>] [--label \
-                     <name>]] [--loader <libphoenix.so> [--lib [<name>=]<extra.so>]... [--plugin \
-                     <name.js|name.wasm>]...] [--frida <gadget.so[.gz]> --frida-bootstrap \
-                     <bootstrap.js> [--frida-script <x.js>]...] <split.apk>...\n       patcher \
-                     --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>\n       \
-                     patcher --check-host <base.apk>";
+                     <name>] [--icon <image.png>]] [--stock | --loader <libphoenix.so> [--lib \
+                     [<name>=]<extra.so>]... [--plugin <name.js|name.wasm>]...] [--frida \
+                     <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> [--frida-script \
+                     <x.js>]...] <split.apk>...\n       patcher --swap --loader <libphoenix.so> \
+                     --out <file.apk> <patched.apk>\n       patcher --check-host <base.apk>";
 
 #[derive(Default)]
 struct Args {
@@ -64,8 +67,10 @@ struct Args {
    merge:     bool,
    swap:      bool,
    check:     bool,
+   gate:      Gate,
    package:   Option<String>,
    label:     Option<String>,
+   icon:      Option<PathBuf>,
    loader:    Option<PathBuf>,
    libraries: Vec<PathBuf>,
    plugins:   Vec<PathBuf>,
@@ -86,8 +91,10 @@ impl Args {
             Some("--merge") => parsed.merge = true,
             Some("--swap") => parsed.swap = true,
             Some("--check-host") => parsed.check = true,
+            Some("--stock") => parsed.gate = Gate::Stock,
             Some("--package") => parsed.package = Some(text(value()?)?),
             Some("--label") => parsed.label = Some(text(value()?)?),
+            Some("--icon") => parsed.icon = Some(value()?),
             Some("--loader") => parsed.loader = Some(value()?),
             Some("--lib") => parsed.libraries.push(value()?),
             Some("--plugin") => parsed.plugins.push(value()?),
@@ -107,8 +114,9 @@ impl Args {
       }
       ensure!(!parsed.apks.is_empty() && parsed.out.is_some(), "{USAGE}");
       ensure!(
-         parsed.merge || (parsed.package.is_none() && parsed.label.is_none()),
-         "--package and --label need --merge"
+         parsed.merge
+            || (parsed.package.is_none() && parsed.label.is_none() && parsed.icon.is_none()),
+         "--package, --label and --icon need --merge"
       );
       ensure!(
          !parsed.swap || (parsed.loader.is_some() && parsed.apks.len() == 1 && !parsed.merge),
@@ -165,7 +173,11 @@ impl Args {
             Ok(Frida::new(read(gadget)?, script)?)
          })
          .transpose()?;
-      Ok(Payload { runtime, frida })
+      Ok(Payload {
+         runtime,
+         frida,
+         gate: self.gate,
+      })
    }
 }
 
@@ -215,6 +227,10 @@ fn main() -> misstep::Result<()> {
          Some(name) => name.parse::<PackageName>()?,
          None => PackageName::default(),
       };
+      let icon = match &args.icon {
+         Some(path) => Some(Icon::from_png(read(path)?)?),
+         None => None,
+      };
       let mut apks = args
          .apks
          .iter()
@@ -225,6 +241,7 @@ fn main() -> misstep::Result<()> {
          &prepared,
          &package,
          args.label.as_deref(),
+         icon.as_ref(),
          &mut log,
       )?;
       save(out, &apk)?;

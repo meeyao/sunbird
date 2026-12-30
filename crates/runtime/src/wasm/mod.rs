@@ -14,19 +14,26 @@
 
 pub mod actions;
 pub mod appearance;
+pub mod completions;
+pub mod folds;
 mod bindings;
+pub mod commands;
 pub mod decorations;
 pub mod endpoint;
 pub mod entities;
+mod database;
+pub mod files;
 pub mod imports;
 pub mod json;
 pub mod pages;
 pub mod picks;
 pub mod regex;
+mod secrets;
 pub mod session;
 pub mod tabs;
 
 use std::{
+   borrow::Cow,
    collections::{
       BTreeMap,
       BTreeSet,
@@ -75,6 +82,7 @@ use wasmtime::{
    component::{
       Component,
       HasSelf,
+      InstancePre,
       Linker,
       ResourceTable,
       types::ComponentItem,
@@ -122,9 +130,11 @@ pub enum WasmError {
    Manifest { name: String },
    #[error("{name}: needs Sunbird {min} or newer")]
    TooOld { name: String, min: String },
-   /// The plugin imports a function or type this host lacks. The WIT only
-   /// grows, so the plugin was built for a newer Sunbird.
-   #[error("{name}: needs a newer Sunbird ({detail})")]
+   #[error("{name}: needs a Discord build from {min} or later, update Discord")]
+   DiscordTooOld { name: String, min: String },
+   /// The plugin imports a function or type this host lacks: one added after
+   /// this Sunbird, or one removed since the plugin was built.
+   #[error("{name}: built for another Sunbird, check for updates ({detail})")]
    Outdated { name: String, detail: String },
    #[error("{name}: {message}")]
    Start { name: String, message: String },
@@ -144,19 +154,31 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   min_discord: Option<String>,
+   #[serde(default)]
+   restart:     bool,
+}
+
+impl Manifest {
+   /// Whether the plugin starts, by the user's choice or else its default.
+   fn starts(&self, toggled: Option<bool>) -> bool {
+      toggled.unwrap_or_else(|| self.enabled != Some(false))
+   }
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 21] = [
+const GRANTED: &[(&str, Option<Permission>)] = &[
    ("types", None),
    ("entities", None),
    ("host", None),
    ("log", None),
    ("storage", None),
+   ("secrets", None),
    ("settings", None),
    ("ui", None),
    ("tweaks", None),
    ("appearance", None),
+   ("sounds", None),
    ("commands", None),
    ("regex", None),
    ("json", None),
@@ -166,7 +188,13 @@ const GRANTED: [(&str, Option<Permission>); 21] = [
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("database", Some(Permission::Database)),
+   ("files", Some(Permission::Files)),
+   ("file-picker", Some(Permission::FilePicker)),
    ("messages", Some(Permission::Messages)),
+   ("native", Some(Permission::Native)),
+   ("gateway-send", Some(Permission::GatewaySend)),
+   ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -176,9 +204,18 @@ pub struct Guest {
    plugin:   Arc<Shared>,
    /// The session that owns this store, which registrations hold.
    session:  Weak<Session>,
+   /// A fresh allocation per session. Taken before the stopping handler runs.
+   secret_owner: Option<Arc<str>>,
    table:    ResourceTable,
+   /// Gateway entries awaiting acknowledgement in this store only.
+   applying: Vec<u64>,
+   recording: Option<u64>,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
+   /// The shortcuts the platform listens for, by setting key.
+   keys:     BTreeMap<String, imports::KeyHold>,
+   gif_handler:   bool,
+   voice_handler: bool,
    blocking: bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -187,19 +224,64 @@ pub struct Guest {
    /// the call may use.
    cpu_at:   Duration,
    allowed:  Duration,
-   /// Why `init` refused, which the executor turns into the failed state.
-   refused:  Option<String>,
+   /// `None` until `init` returns. The executor turns a refusal into the failed state.
+   init:     Option<Result<(), String>>,
+   /// While `on-request` runs on a request that can be held: the token the
+   /// plugin asked to hold it under, if it did.
+   hold:     imports::HoldAsk,
+   /// While `message-clicked` runs: where the click landed.
+   clicked:       bindings::sunbird::plugin::ui::ClickSpot,
+   clicked_piece: Option<bindings::sunbird::plugin::ui::ClickedPiece>,
+   /// One entry per in-flight composer press. Async handlers can overlap.
+   composers:     Vec<crate::ComposerTarget>,
 }
 
 /// A plugin's state that outlives its store across restarts.
 pub struct Shared {
    name:        String,
    permissions: Arc<Permissions>,
-   specs:       Mutex<Vec<bindings::sunbird::plugin::settings::Spec>>,
+   specs:       Mutex<Vec<imports::Definition>>,
+   shortcuts:   Mutex<Vec<bindings::sunbird::plugin::settings::Shortcut>>,
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    storage:     PathBuf,
    io:          Mutex<Io>,
    stored:      Arc<Mutex<imports::Stored>>,
+   database:    Mutex<Option<rusqlite::Connection>>,
+}
+
+impl Shared {
+   fn accept_setting(&self, key: &str, value: Chosen) -> Option<Chosen> {
+      if let Some(spec) = lock(&self.specs)
+         .iter()
+         .find(|spec| spec.setting.key == key)
+      {
+         return spec.setting.control.accept(value);
+      }
+      lock(&self.shortcuts)
+         .iter()
+         .find(|shortcut| shortcut.key == key)
+         .and_then(|shortcut| {
+            imports::shortcut_setting(shortcut, None)
+               .control
+               .accept(value)
+         })
+   }
+
+   /// Hands this plugin's secret settings to the logger to scrub, since its
+   /// own log lines and errors pass through the same console as JS plugins'.
+   fn redact_secrets(&self) {
+      let chosen = lock(&self.chosen).clone();
+      let secrets = lock(&self.specs)
+         .iter()
+         .filter_map(|spec| {
+            match spec.current(&chosen) {
+               crate::Control::Secret(value) => Some(value),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      crate::console::redact(crate::console::Owner::Wasm(self.name.clone()), secrets);
+   }
 }
 
 /// The handler interfaces a plugin exports. Only `lifecycle` is required,
@@ -208,11 +290,26 @@ pub struct Exports {
    lifecycle:     handlers::lifecycle::Guest,
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
+   menu:          Option<handlers::menu_handler::Guest>,
+   click:         Option<handlers::click_handler::Guest>,
+   lens:          Option<handlers::lens_handler::Guest>,
+   edited:        Option<handlers::edited_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
    discord_write: Option<handlers::discord_write_handler::Guest>,
    messages:      Option<handlers::messages_handler::Guest>,
+   commands:      Option<handlers::commands_handler::Guest>,
+   arguments:     Option<handlers::arguments_handler::Guest>,
+   suggestions:   Option<handlers::suggestions_handler::Guest>,
+   invocations:   Option<handlers::invocations_handler::Guest>,
+   option_hints:  Option<handlers::option_suggestions_handler::Guest>,
+   gif:           Option<handlers::gif_handler::Guest>,
+   voice:         Option<handlers::voice_join_handler::Guest>,
+   account:       Option<handlers::account_handler::Guest>,
+   stopping:      Option<handlers::stopping_handler::Guest>,
+   gateway_send:  Option<handlers::gateway_send_handler::Guest>,
+   dm_list:       Option<handlers::dm_list_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -235,11 +332,26 @@ impl Exports {
          lifecycle:     handlers::lifecycle::GuestIndices::new(pre)?.load(&mut *store, instance)?,
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
+         menu:          optional!(menu_handler),
+         click:         optional!(click_handler),
+         lens:          optional!(lens_handler),
+         edited:        optional!(edited_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),
          discord_write: optional!(discord_write_handler),
          messages:      optional!(messages_handler),
+         commands:      optional!(commands_handler),
+         arguments:     optional!(arguments_handler),
+         suggestions:   optional!(suggestions_handler),
+         invocations:   optional!(invocations_handler),
+         option_hints:  optional!(option_suggestions_handler),
+         gif:           optional!(gif_handler),
+         voice:         optional!(voice_join_handler),
+         account:       optional!(account_handler),
+         stopping:      optional!(stopping_handler),
+         gateway_send:  optional!(gateway_send_handler),
+         dm_list:       optional!(dm_list_handler),
       })
    }
 }
@@ -270,18 +382,75 @@ fn token() -> u64 {
    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Clone)]
+pub(super) enum Source {
+   File { path: PathBuf, sha256: [u8; 32] },
+   Bytes(Arc<[u8]>),
+}
+
+impl Source {
+   pub(super) fn file(path: PathBuf, bytes: &[u8]) -> Self {
+      Self::File {
+         path,
+         sha256: sha2::Sha256::digest(bytes).into(),
+      }
+   }
+
+   fn read(&self) -> std::io::Result<Cow<'_, [u8]>> {
+      match self {
+         Self::File { path, sha256 } => {
+            let bytes = std::fs::read(path)?;
+            if sha2::Sha256::digest(&bytes).as_slice() != sha256 {
+               return Err(std::io::Error::new(
+                  std::io::ErrorKind::InvalidData,
+                  "plugin file changed on disk",
+               ));
+            }
+            Ok(Cow::Owned(bytes))
+         },
+         Self::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
+      }
+   }
+
+   fn to_arc(&self) -> Option<Arc<[u8]>> {
+      match self {
+         Self::File { .. } => self.read().ok().map(|bytes| Arc::from(bytes.into_owned())),
+         Self::Bytes(bytes) => Some(Arc::clone(bytes)),
+      }
+   }
+}
+
 pub(crate) struct Plugin {
    shared: Arc<Shared>,
-   bytes:  Arc<[u8]>,
+   source: Source,
+   crc:    u32,
+   sha256: String,
    header: Header,
    state:  Mutex<Lifecycle>,
 }
 
 pub(super) struct Checked {
    manifest:    Manifest,
-   /// Absent when the component targets another platform.
-   component:   Option<Component>,
+   code:        Code,
    permissions: Permissions,
+}
+
+pub(super) struct PreparedBundled {
+   source:  Source,
+   bytes:   Vec<u8>,
+   choices: Choices,
+   checked: Checked,
+}
+
+enum Code {
+   Linked(InstancePre<Guest>),
+   /// Left off, so it compiles once turned on and a cold start skips it.
+   Deferred,
+   /// Targets another platform.
+   Foreign,
+   /// This host can't run it, for the reason given. It stays listed as
+   /// failed, so the update check still offers a copy that runs.
+   Unlinked(String),
 }
 
 pub struct Host {
@@ -289,7 +458,10 @@ pub struct Host {
    linker:  Linker<Guest>,
    plugins: Mutex<BTreeMap<String, Arc<Plugin>>>,
    /// The components the patcher bundled, which a Discord update carries over.
-   bundled: Mutex<BTreeMap<String, Arc<[u8]>>>,
+   bundled: Mutex<BTreeMap<String, Source>>,
+   /// The sessions of plugins turned off or removed whose last call still
+   /// runs, by plugin.
+   leaving: Mutex<BTreeMap<String, Arc<Session>>>,
    clock:   Clock,
    cache:   PathBuf,
 }
@@ -303,6 +475,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[must_use]
 pub fn host() -> Option<&'static Host> {
    HOST.get()
+}
+
+/// Android added `membarrier` to the app seccomp allowlist in API 29
+/// (Android 10). Earlier 64-bit devices kill the process with `SIGSYS` when
+/// Cranelift flushes a newly published JIT image's pipeline.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn android_needs_pulley() -> bool {
+   const MEMBARRIER_API: u32 = 29;
+   let mut value = [0u8; 92];
+   // SAFETY: `ro.build.version.sdk` is NUL-terminated and `value` holds
+   // Bionic's `PROP_VALUE_MAX` (92) bytes.
+   let len = unsafe {
+      libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr().cast())
+   };
+   usize::try_from(len)
+      .ok()
+      .and_then(|len| std::str::from_utf8(&value[..len]).ok())
+      .and_then(|sdk| sdk.trim().parse::<u32>().ok())
+      .is_some_and(|api| api < MEMBARRIER_API)
 }
 
 /// Starts the engine. Plugins load afterwards through [`Host::load`].
@@ -330,15 +521,23 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
    if cfg!(target_pointer_width = "64") {
       config.memory_reservation(128 << 20);
    }
-   // iOS forbids writable executable pages, so it runs Pulley bytecode
-   // there, without the signal handlers native code traps through.
+   // iOS forbids writable executable pages, and Android before API 29
+   // (Android 10) kills the process with SIGSYS on the `membarrier` syscall
+   // Cranelift's aarch64 icache flush calls, so both run Pulley bytecode.
    let pulley = if cfg!(target_pointer_width = "32") {
       Some("pulley32")
    } else if cfg!(target_os = "ios") {
       config.signals_based_traps(false);
       Some("pulley64")
    } else {
-      None
+      #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+      {
+         android_needs_pulley().then_some("pulley64")
+      }
+      #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+      {
+         None
+      }
    };
    if let Some(pulley) = pulley {
       config.target(pulley).map_err(failed("engine"))?;
@@ -365,10 +564,15 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
          linker,
          plugins: Mutex::new(BTreeMap::new()),
          bundled: Mutex::new(BTreeMap::new()),
+         leaving: Mutex::new(BTreeMap::new()),
          clock,
          cache,
       }
    }))
+}
+
+fn forget_secrets(name: &str) {
+   crate::console::redact(crate::console::Owner::Wasm(name.to_owned()), []);
 }
 
 fn hash(value: &impl std::hash::Hash) -> u64 {
@@ -381,10 +585,29 @@ fn hash(value: &impl std::hash::Hash) -> u64 {
 }
 
 impl Host {
+   fn store_bundled(&self, bytes: &[u8]) -> Source {
+      let sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
+      let dir = self.cache.join("bundled");
+      let path = dir.join(format!("{}.wasm", crate::hex(&sha256)));
+      let write = || {
+         std::fs::create_dir_all(&dir)?;
+         crate::atomic_file::replace(&path, bytes)
+      };
+      if std::fs::read(&path).is_ok_and(|existing| existing == bytes) || write().is_ok() {
+         Source::File { path, sha256 }
+      } else {
+         Source::Bytes(Arc::from(bytes))
+      }
+   }
+
    /// Compiles the plugins in `found` whose code isn't cached yet, several at
    /// once, so [`Self::load_installed`] finds each one cached and starts them
    /// in order, as closely spaced as on a warm start.
-   fn compile_missing(&self, found: &BTreeMap<String, std::io::Result<Vec<u8>>>) {
+   fn compile_missing(
+      &self,
+      found: &BTreeMap<String, std::io::Result<(Source, Vec<u8>)>>,
+      saved: &SavedChoices,
+   ) {
       // Android loads plugins in the library's constructor, under the linker's
       // lock, which a compiler panic unwinding on another thread would wait on
       // forever while the constructor waits for that thread.
@@ -394,7 +617,12 @@ impl Host {
       // Largest first, so the slowest compile never starts last.
       let mut plugins = found
          .iter()
-         .filter_map(|(name, bytes)| Some((name, bytes.as_ref().ok()?)))
+         .filter_map(|(name, entry)| {
+            let (_, bytes) = entry.as_ref().ok()?;
+            let manifest = vet(name, bytes).ok()?;
+            (manifest.platform.supported() && manifest.starts(saved.toggled(name)))
+               .then_some((name, bytes))
+         })
          .collect::<Vec<_>>();
       plugins.sort_by_key(|(_, bytes)| std::cmp::Reverse(bytes.len()));
       let threads = thread::available_parallelism()
@@ -417,10 +645,7 @@ impl Host {
       // The threads hash the plugins too, which is all a warm start does here.
       let work = || {
          while let Some((name, bytes)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
-            // The load loop turns these away before compiling them.
-            if unwritable.load(Ordering::Relaxed)
-               || !vet(name, bytes).is_ok_and(|manifest| manifest.platform.supported())
-            {
+            if unwritable.load(Ordering::Relaxed) {
                continue;
             }
             let cached = self.cache_path(bytes);
@@ -527,6 +752,10 @@ impl Host {
    /// or why this host can't run it.
    pub(super) fn check(&self, name: &str, bytes: &[u8]) -> Result<Checked, WasmError> {
       let manifest = vet(name, bytes)?;
+      self.checked(name, bytes, manifest)
+   }
+
+   fn checked(&self, name: &str, bytes: &[u8], manifest: Manifest) -> Result<Checked, WasmError> {
       if !manifest.platform.supported() {
          // Keep foreign components visible without compiling them or resolving their imports.
          if !wasmparser::Parser::is_component(bytes) {
@@ -543,10 +772,25 @@ impl Host {
             })?;
          return Ok(Checked {
             manifest,
-            component: None,
+            code: Code::Foreign,
             permissions: grants_of(name, bytes)?,
          });
       }
+      let (pre, grants) = self.link(name, bytes)?;
+      Ok(Checked {
+         manifest,
+         code: Code::Linked(pre),
+         permissions: Permissions::Declared(grants),
+      })
+   }
+
+   /// The code of plugin `name` linked against this host, and the grants its
+   /// imports ask for.
+   fn link(
+      &self,
+      name: &str,
+      bytes: &[u8],
+   ) -> Result<(InstancePre<Guest>, BTreeSet<Permission>), WasmError> {
       let component = self.compile(name, bytes)?;
       let grants = self.grants(name, &component)?;
       let pre = self.linker.instantiate_pre(&component).map_err(|err| {
@@ -561,39 +805,65 @@ impl Host {
             message: format!("{err:#}"),
          });
       }
-      Ok(Checked {
-         manifest,
-         component: Some(component),
-         permissions: Permissions::Declared(grants),
-      })
+      Ok((pre, grants))
    }
 
    /// Loads or replaces the plugin `name` from `bytes`, starting it when the
    /// user has it on. Returns whether a start was attempted.
-   pub fn load(
+   fn load(
       &'static self,
       name: &str,
-      bytes: Vec<u8>,
+      source: Source,
+      bytes: &[u8],
       choices: Choices,
    ) -> Result<bool, WasmError> {
       let state = crate::state().ok_or(WasmError::NotStarted)?;
-      let checked = self.check(name, &bytes)?;
-      Ok(self.load_checked(name, bytes, choices, checked, state.storage_path(name)))
+      let checked = self.check_for_choices(name, bytes, &choices)?;
+      Ok(self.load_checked(name, source, bytes, choices, checked, state.storage_path(name)))
+   }
+
+   fn check_for_choices(
+      &self,
+      name: &str,
+      bytes: &[u8],
+      choices: &Choices,
+   ) -> Result<Checked, WasmError> {
+      let manifest = vet(name, bytes)?;
+      if manifest.platform.supported() && !manifest.starts(choices.enabled) {
+         Ok(Checked {
+            manifest,
+            code: Code::Deferred,
+            permissions: grants_of(name, bytes)?,
+         })
+      } else {
+         self.checked(name, bytes, manifest.clone()).or_else(|err| {
+            log::error!("{err}");
+            Ok(Checked {
+               manifest,
+               code: Code::Unlinked(err.to_string()),
+               permissions: grants_of(name, bytes)
+                  .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new())),
+            })
+         })
+      }
    }
 
    pub(super) fn load_checked(
       &'static self,
       name: &str,
-      bytes: Vec<u8>,
+      source: Source,
+      bytes: &[u8],
       choices: Choices,
       checked: Checked,
       storage: PathBuf,
    ) -> bool {
       let Checked {
          manifest,
-         component,
+         code,
          permissions,
       } = checked;
+      let Choices { enabled, chosen } = choices;
+      let requested = manifest.starts(enabled);
       let header = Header {
          platform:    manifest.platform,
          description: manifest.description,
@@ -601,43 +871,51 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         min_discord: manifest.min_discord,
+         restart:     manifest.restart,
       };
-      let Choices { enabled, chosen } = choices;
-      let requested = enabled.unwrap_or(!header.default_off);
+      let crc = crc32fast::hash(bytes);
+      let sha256 = crate::repos::sha256(bytes);
       let token = token();
+      let (state, pre) = match code {
+         Code::Foreign => (Lifecycle::Unsupported { requested }, None),
+         Code::Unlinked(why) => (Lifecycle::Failed(why), None),
+         Code::Linked(pre) if requested => (Lifecycle::Starting { token, traps: 0 }, Some(pre)),
+         Code::Linked(_) | Code::Deferred => (Lifecycle::Off, None),
+      };
       let plugin = Arc::new(Plugin {
          shared: Arc::new(Shared {
             name:        name.to_owned(),
             permissions: Arc::new(permissions),
             specs:       Mutex::new(Vec::new()),
+            shortcuts:   Mutex::new(Vec::new()),
             chosen:      Mutex::new(chosen),
+            database:    Mutex::default(),
             stored:      imports::stored(&storage),
             storage,
             io:          Mutex::default(),
          }),
-         bytes: bytes.into(),
+         source,
+         crc,
+         sha256,
          header,
-         state: Mutex::new(if component.is_none() {
-            Lifecycle::Unsupported { requested }
-         } else if requested {
-            Lifecycle::Starting { token, traps: 0 }
-         } else {
-            Lifecycle::Off
-         }),
+         state: Mutex::new(state),
       });
       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if let Some(previous) = previous {
          previous.stop(Lifecycle::Off);
+         crate::native::cancel_questions(name);
       }
-      let Some(component) = component.filter(|_| requested) else {
+      self.cut_short(name);
+      let Some(pre) = pre else {
          return false;
       };
-      self.boot(&plugin, &component, token);
+      self.boot(&plugin, &pre, token);
       true
    }
 
    /// Starts a session for `plugin` if it is still starting under `token`.
-   fn boot(&'static self, plugin: &Arc<Plugin>, component: &Component, token: u64) {
+   fn boot(&'static self, plugin: &Arc<Plugin>, pre: &InstancePre<Guest>, token: u64) {
       let session = Arc::new(Session::new(
          Arc::clone(&plugin.shared),
          Arc::downgrade(plugin),
@@ -645,21 +923,29 @@ impl Host {
       let guest = Guest {
          plugin:   Arc::clone(&plugin.shared),
          session:  Arc::downgrade(&session),
+         secret_owner: Some(crate::secrets::owner(crate::update::Format::Wasm, &plugin.shared.name)),
          table:    ResourceTable::new(),
+         applying: Vec::new(),
+         recording: None,
          holds:    BTreeMap::new(),
+         keys:     BTreeMap::new(),
+         gif_handler:   false,
+         voice_handler: false,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
-         refused:  None,
+         init:     None,
+         hold:     imports::HoldAsk::Closed,
+         clicked:       bindings::sunbird::plugin::ui::ClickSpot::Message,
+         clicked_piece: None,
+         composers:     Vec::new(),
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);
       self.clock.enter();
-      let instance = self.linker.instantiate_pre(component).and_then(|pre| {
-         let instance = futures::executor::block_on(pre.instantiate_async(&mut store))?;
-         Exports::load(&mut store, &pre, &instance)
-      });
+      let instance = futures::executor::block_on(pre.instantiate_async(&mut store))
+         .and_then(|instance| Exports::load(&mut store, pre, &instance));
       self.clock.leave();
       let instance = match instance {
          Ok(instance) => Arc::new(instance),
@@ -676,6 +962,8 @@ impl Host {
          if now != token {
             return;
          }
+         store.data_mut().gif_handler = instance.gif.is_some();
+         store.data_mut().voice_handler = instance.voice.is_some();
          session.start(Live { store, instance });
          *state = Lifecycle::Running {
             session: Arc::clone(&session),
@@ -685,9 +973,7 @@ impl Host {
       session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
             let started = instance.lifecycle.call_init(accessor).await?;
-            if let Err(message) = started {
-               accessor.with(|mut access| access.get().refused = Some(message));
-            }
+            accessor.with(|mut access| access.get().init = Some(started));
             Ok(())
          })
       }));
@@ -695,8 +981,29 @@ impl Host {
 
    /// Compiles plugin `plugin` and boots it under `token`.
    fn restart(&'static self, plugin: &Arc<Plugin>, token: u64) {
-      match self.compile(&plugin.shared.name, &plugin.bytes) {
-         Ok(component) => self.boot(plugin, &component, token),
+      let name = &plugin.shared.name;
+      let bytes = match plugin.source.read() {
+         Ok(bytes) => bytes,
+         Err(err) => {
+            plugin.fail_start(token, format!("could not read plugin: {err}"));
+            return;
+         },
+      };
+      let linked = self.link(name, &bytes).and_then(|(pre, grants)| {
+         // A plugin loaded while off took its grants from its import names,
+         // and its code must not link against more.
+         match &*plugin.shared.permissions {
+            Permissions::Declared(declared) if *declared == grants => Ok(pre),
+            _ => {
+               Err(WasmError::Start {
+                  name:    name.clone(),
+                  message: "its code asks for other grants than its import names".to_owned(),
+               })
+            },
+         }
+      });
+      match linked {
+         Ok(pre) => self.boot(plugin, &pre, token),
          Err(err) => plugin.fail_start(token, err.to_string()),
       }
    }
@@ -708,13 +1015,66 @@ impl Host {
    /// The component the patcher bundled as plugin `name`.
    #[must_use]
    pub fn bundled(&self, name: &str) -> Option<Arc<[u8]>> {
-      lock(&self.bundled).get(name).cloned()
+      lock(&self.bundled).get(name).cloned()?.to_arc()
+   }
+
+   pub(super) fn prepare_bundled(
+      &self,
+      name: &str,
+      choices_path: &Path,
+   ) -> Result<Option<PreparedBundled>, WasmError> {
+      let Some(source) = lock(&self.bundled).get(name).cloned() else {
+         return Ok(None);
+      };
+      let choices = choices(choices_path, name)?;
+      let bytes = source
+         .read()
+         .map_err(|err| {
+            WasmError::Start {
+               name:    name.to_owned(),
+               message: err.to_string(),
+            }
+         })?
+         .into_owned();
+      let checked = self.check_for_choices(name, &bytes, &choices)?;
+      Ok(Some(PreparedBundled {
+         source,
+         bytes,
+         choices,
+         checked,
+      }))
+   }
+
+   pub(super) fn activate_bundled(
+      &'static self,
+      name: &str,
+      prepared: PreparedBundled,
+      storage: PathBuf,
+   ) -> bool {
+      self.load_checked(
+         name,
+         prepared.source,
+         &prepared.bytes,
+         prepared.choices,
+         prepared.checked,
+         storage,
+      )
    }
 
    /// The component plugin `name` runs.
    #[must_use]
    pub fn code(&self, name: &str) -> Option<Arc<[u8]>> {
-      self.plugin(name).map(|plugin| Arc::clone(&plugin.bytes))
+      self.plugin(name)?.source.to_arc()
+   }
+
+   #[must_use]
+   pub fn code_crc(&self, name: &str) -> Option<u32> {
+      self.plugin(name).map(|plugin| plugin.crc)
+   }
+
+   #[must_use]
+   pub fn code_sha256(&self, name: &str) -> Option<String> {
+      self.plugin(name).map(|plugin| plugin.sha256.clone())
    }
 
    /// What plugin `name`'s imports grant it.
@@ -744,7 +1104,7 @@ impl Host {
          return Err(crate::ToggleError::Unsupported);
       }
       if !enabled {
-         plugin.stop(Lifecycle::Off);
+         self.leave(&plugin);
          return Ok(());
       }
       let token = token();
@@ -755,6 +1115,7 @@ impl Host {
          }
          *state = Lifecycle::Starting { token, traps: 0 };
       }
+      self.cut_short(name);
       self.restart(&plugin, token);
       Ok(())
    }
@@ -768,15 +1129,20 @@ impl Host {
       choices_path: &Path,
       bundled: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
-      lock(&self.bundled).extend(
-         bundled
-            .iter()
-            .map(|(name, bytes)| (name.clone(), Arc::<[u8]>::from(bytes.as_slice()))),
-      );
-      let mut found = bundled
-         .into_iter()
-         .map(|(name, bytes)| (name, Ok(bytes)))
-         .collect::<BTreeMap<_, _>>();
+      // Client Theme moved to the desktop Themes tab. Old copies would
+      // clear the user's saved theme when they start.
+      let retired = |name: &str| {
+         name == "client-theme" || crate::js::RETIRED.iter().any(|(old, _)| *old == name)
+      };
+      let mut found = BTreeMap::new();
+      for (name, bytes) in bundled {
+         if retired(&name) {
+            continue;
+         }
+         let source = self.store_bundled(&bytes);
+         lock(&self.bundled).insert(name.clone(), source.clone());
+         found.insert(name, Ok((source, bytes)));
+      }
       for path in std::fs::read_dir(dir)
          .into_iter()
          .flatten()
@@ -787,26 +1153,29 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
+            .filter(|name| !retired(name))
+            .map(str::to_owned)
          else {
             continue;
          };
-         found.insert(name.to_owned(), std::fs::read(&path));
+         let entry = std::fs::read(&path).map(|bytes| (Source::file(path, &bytes), bytes));
+         found.insert(name, entry);
       }
       let mut saved = SavedChoices::read(choices_path);
       // No plugin starts without its choices, so none is compiled for nothing.
-      if saved.is_ok() {
-         self.compile_missing(&found);
+      if let Ok(saved) = &saved {
+         self.compile_missing(&found, saved);
       }
       let mut names = Vec::new();
-      for (name, bytes) in found {
-         let loaded = bytes
+      for (name, entry) in found {
+         let loaded = entry
             .map_err(|err| {
                WasmError::Start {
                   name:    name.clone(),
                   message: err.to_string(),
                }
             })
-            .and_then(|bytes| {
+            .and_then(|(source, bytes)| {
                let choices = saved
                   .as_mut()
                   .map(|saved| saved.take(&name))
@@ -816,7 +1185,7 @@ impl Host {
                         message: message.clone(),
                      }
                   })?;
-               self.load(&name, bytes, choices)
+               self.load(&name, source, &bytes, choices)
             });
          match loaded {
             Ok(true) => names.push(name),
@@ -843,6 +1212,9 @@ impl Host {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      // The new session loads its native libraries again, whose `init` runs
+      // on the same image and expects the old hooks gone.
+      crate::native::unload(name);
       self.restart(&plugin, token);
    }
 
@@ -860,18 +1232,88 @@ impl Host {
       (enabled, disabled)
    }
 
+   /// Removes a plugin after its last call.
    pub fn unload(&self, name: &str) {
+      let plugin = lock(&self.plugins).remove(name);
+      if let Some(plugin) = plugin {
+         self.leave(&plugin);
+         self.forget_if_gone(name);
+      }
+   }
+
+   /// Removes a plugin at once, or ends the last call of a removed one, for
+   /// the JS plugin that took its place.
+   pub fn replace(&self, name: &str) {
       let plugin = lock(&self.plugins).remove(name);
       if let Some(plugin) = plugin {
          plugin.stop(Lifecycle::Off);
       }
+      self.cut_short(name);
+      self.forget_if_gone(name);
+   }
+
+   /// Turns `plugin` off as the user asked, after its last call.
+   fn leave(&self, plugin: &Plugin) {
+      let session = {
+         let mut state = lock(&plugin.state);
+         match std::mem::replace(&mut *state, Lifecycle::Off) {
+            Lifecycle::Running { session, .. } => {
+               lock(&self.leaving).insert(plugin.shared.name.clone(), Arc::clone(&session));
+               Some(session)
+            },
+            _ => None,
+         }
+      };
+      if let Some(session) = session {
+         session.finish();
+      }
+      crate::native::unload(&plugin.shared.name);
+   }
+
+   /// Ends the last call of the plugin `name` if it still runs.
+   fn cut_short(&self, name: &str) {
+      let leaving = lock(&self.leaving).remove(name);
+      if let Some(leaving) = leaving {
+         leaving.close();
+      }
+   }
+
+   /// Closes `session` after its last call. A removed plugin's secrets are
+   /// scrubbed from its log lines until then.
+   fn left(&self, session: &Arc<Session>) {
+      let name = &session.shared.name;
+      {
+         let mut leaving = lock(&self.leaving);
+         if !leaving
+            .get(name)
+            .is_some_and(|now| Arc::ptr_eq(now, session))
+         {
+            return;
+         }
+         leaving.remove(name);
+      }
+      session.close();
+      self.forget_if_gone(name);
+   }
+
+   fn forget_if_gone(&self, name: &str) {
+      // A replacement must not register its secrets between the check and the clear.
+      let plugins = lock(&self.plugins);
+      if !plugins.contains_key(name) && !lock(&self.leaving).contains_key(name) {
+         forget_secrets(name);
+      }
+      drop(plugins);
    }
 
    pub fn set_setting(&self, name: &str, key: &str, value: Chosen) {
       let Some(plugin) = self.plugin(name) else {
          return;
       };
+      let Some(value) = plugin.shared.accept_setting(key, value) else {
+         return;
+      };
       lock(&plugin.shared.chosen).insert(key.to_owned(), value.clone());
+      plugin.shared.redact_secrets();
       let key = key.to_owned();
       let Some(session) = plugin.session() else {
          return;
@@ -909,6 +1351,22 @@ impl Host {
       }));
    }
 
+   /// Tells every running plugin that exports `account-handler` that `user`
+   /// came to the front.
+   pub fn account_switched(&self, user: u64) {
+      let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
+      for session in plugins.iter().filter_map(|plugin| plugin.session()) {
+         session.run(Box::new(move |accessor, instance| {
+            Box::pin(async move {
+               match instance.account.as_ref() {
+                  Some(handler) => handler.call_switched(accessor, user).await,
+                  None => Ok(()),
+               }
+            })
+         }));
+      }
+   }
+
    /// Each running plugin's settings choices, for `plugins.json`.
    #[must_use]
    pub fn chosen(&self) -> BTreeMap<String, BTreeMap<String, Chosen>> {
@@ -942,6 +1400,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(&self.shared.name);
    }
 
    /// Marks a start under `token` failed, unless something overtook it.
@@ -965,6 +1424,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(&self.shared.name);
    }
 
    /// Restarts after a backoff when `session`, which trapped, still runs the
@@ -989,6 +1449,7 @@ impl Plugin {
          if let Lifecycle::Running { session, .. } = old {
             session.close();
          }
+         crate::native::unload(name);
          return;
       };
       log::error!("[{name}] trapped, restarting in {wait:?}: {err:#}");
@@ -998,6 +1459,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(name);
       let (Some(exec), Some(host)) = (session::exec(), host()) else {
          return;
       };
@@ -1032,6 +1494,12 @@ impl Plugin {
 
    fn info(&self) -> PluginInfo {
       let specs = lock(&self.shared.specs).clone();
+      // Phones have no keyboard shortcuts to change.
+      let shortcuts = if cfg!(any(target_os = "android", target_os = "ios")) {
+         Vec::new()
+      } else {
+         lock(&self.shared.shortcuts).clone()
+      };
       let chosen = lock(&self.shared.chosen).clone();
       let state = match &*lock(&self.state) {
          Lifecycle::Unsupported { requested } => PluginState::Unsupported { requested: *requested },
@@ -1045,8 +1513,18 @@ impl Plugin {
          installed: true,
          header: self.header.clone(),
          settings: specs
-            .iter()
-            .map(|spec| imports::setting_of(spec, chosen.get(&spec.key)))
+            .into_iter()
+            .map(|spec| {
+               Setting {
+                  control: spec.current(&chosen),
+                  ..spec.setting
+               }
+            })
+            .chain(
+               shortcuts
+                  .iter()
+                  .map(|spec| imports::shortcut_setting(spec, chosen.get(&spec.key))),
+            )
             .collect::<Vec<Setting>>(),
          permissions: self.shared.permissions.declared(),
       }
@@ -1057,8 +1535,16 @@ impl Plugin {
 #[derive(Default)]
 pub struct Choices {
    /// `None` when the user never toggled it, so its default applies.
-   enabled: Option<bool>,
-   chosen:  BTreeMap<String, Chosen>,
+   pub enabled: Option<bool>,
+   chosen:             BTreeMap<String, Chosen>,
+}
+
+impl Choices {
+   /// A saved setting, before the plugin applies its defaults.
+   #[must_use]
+   pub fn setting(&self, key: &str) -> Option<&Chosen> {
+      self.chosen.get(key)
+   }
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1091,18 +1577,26 @@ impl SavedChoices {
       }
    }
 
-   /// Takes plugin `name`'s entry.
-   fn take(&mut self, name: &str) -> Choices {
-      let enabled = if self.disabled.contains(name) {
+   /// Whether the user turned plugin `name` on or off.
+   fn toggled(&self, name: &str) -> Option<bool> {
+      if self.disabled.contains(name) {
          Some(false)
       } else if self.enabled.contains(name) {
          Some(true)
       } else {
          None
-      };
+      }
+   }
+
+   /// Takes plugin `name`'s entry.
+   fn take(&mut self, name: &str) -> Choices {
       Choices {
-         enabled,
-         chosen: self.settings.remove(name).unwrap_or_default(),
+         enabled: if crate::safe_mode() {
+            Some(false)
+         } else {
+            self.toggled(name)
+         },
+         chosen:  self.settings.remove(name).unwrap_or_default(),
       }
    }
 }
@@ -1132,13 +1626,28 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
       }
    };
    let mut grants = BTreeSet::new();
+   // Only the outer component's instance imports, the ones the host links,
+   // since a nested component's imports may be satisfied inside the plugin.
+   let mut depth = 0_usize;
    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-      let payload = payload.map_err(broken)?;
-      let wasmparser::Payload::ComponentImportSection(imports) = payload else {
-         continue;
+      let imports = match payload.map_err(broken)? {
+         wasmparser::Payload::ModuleSection { .. }
+         | wasmparser::Payload::ComponentSection { .. } => {
+            depth += 1;
+            continue;
+         },
+         wasmparser::Payload::End(_) => {
+            depth = depth.saturating_sub(1);
+            continue;
+         },
+         wasmparser::Payload::ComponentImportSection(imports) if depth == 0 => imports,
+         _ => continue,
       };
       for import in imports {
          let import = import.map_err(broken)?;
+         if !matches!(import.ty, wasmparser::ComponentTypeRef::Instance(_)) {
+            continue;
+         }
          let interface = import
             .name
             .name
@@ -1177,7 +1686,21 @@ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
          min:  min.clone(),
       });
    }
+   if manifest.platform.supported()
+      && let Some(min) = &manifest.min_discord
+      && crate::update::discord_outdated(min)
+   {
+      return Err(WasmError::DiscordTooOld {
+         name: name.to_owned(),
+         min:  min.clone(),
+      });
+   }
    Ok(manifest)
+}
+
+/// The `min-sunbird` component `bytes` declare.
+pub(crate) fn min_sunbird(bytes: &[u8]) -> Option<String> {
+   manifest(bytes)?.min_sunbird
 }
 
 /// Reads the `sunbird:manifest` custom section, which the core module carries
@@ -1200,19 +1723,55 @@ fn manifest(bytes: &[u8]) -> Option<Manifest> {
 mod platform_tests {
    use super::*;
 
-   #[test]
-   fn foreign_component_stays_listed_without_a_session() {
-      // A valid component containing only a manifest. It has no lifecycle export to start.
-      let section = b"\x10sunbird:manifest{\"platform\":\"unknown\", \"enabled\":false}";
+   fn foreign_component(extra: &str) -> Vec<u8> {
+      component(&format!(
+         "{{\"platform\":\"unknown\", \"enabled\":false, \"description\":\"{extra}\"}}"
+      ))
+   }
+
+   /// A component holding only `manifest`.
+   fn component(manifest: &str) -> Vec<u8> {
+      let mut section = Vec::with_capacity(17 + manifest.len());
+      section.push(16);
+      section.extend_from_slice(b"sunbird:manifest");
+      section.extend_from_slice(manifest.as_bytes());
       let mut bytes = b"\0asm\x0d\0\x01\0\0".to_vec();
       bytes.push(u8::try_from(section.len()).unwrap());
       bytes.extend(section);
+      bytes
+   }
+
+   #[test]
+   fn old_client_theme_is_skipped_on_disk_and_in_bundles() {
+      let dir = std::env::temp_dir().join(format!("sunbird-retired-{}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let host = start(&dir).unwrap();
+      let bytes = foreign_component("retired");
+      std::fs::write(dir.join("client-theme.wasm"), &bytes).unwrap();
+      let bundled = BTreeMap::from([("client-theme".to_owned(), bytes)]);
+      host.load_installed(&dir, &dir.join("plugins.json"), bundled);
+      assert!(host.plugin("client-theme").is_none());
+      assert!(host.bundled("client-theme").is_none());
+      let _ = std::fs::remove_dir_all(dir);
+   }
+
+   #[test]
+   fn foreign_component_stays_listed_without_a_session() {
+      // A valid component containing only a manifest. It has no lifecycle export to start.
+      let bytes = foreign_component("a");
       let dir = std::env::temp_dir().join("sunbird-platform-test");
       let host = start(&dir).unwrap();
       let name = "unsupported-fixture";
       let checked = host.check(name, &bytes).unwrap();
       let choices = Choices { enabled: Some(true), ..Choices::default() };
-      assert!(!host.load_checked(name, bytes, choices, checked, dir.join("storage.json")));
+      assert!(!host.load_checked(
+         name,
+         Source::Bytes(bytes.clone().into()),
+         &bytes,
+         choices,
+         checked,
+         dir.join("storage.json"),
+      ));
       assert!(matches!(host.set_enabled(name, true), Err(crate::ToggleError::Unsupported)));
       host.reload(name);
       let plugin = host.plugin(name).unwrap();
@@ -1221,5 +1780,64 @@ mod platform_tests {
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
       host.unload(name);
+   }
+
+   #[test]
+   fn a_discord_with_no_build_date_runs_every_plugin() {
+      // Tests have no platform, so the running Discord's day is unknown.
+      let bytes = component(r#"{"description":"dated","min-discord":"2999-01-01"}"#);
+      assert_eq!(
+         manifest(&bytes).unwrap().min_discord.as_deref(),
+         Some("2999-01-01")
+      );
+      assert!(vet("dated", &bytes).is_ok());
+   }
+
+   #[test]
+   fn refused_component_stays_listed_as_failed() {
+      // It runs here, but has no lifecycle export to start.
+      let bytes = component(r#"{"version":"1.0.0"}"#);
+      let dir = std::env::temp_dir().join("sunbird-platform-test");
+      let host = start(&dir).unwrap();
+      let name = "refused-fixture";
+      assert!(host.check(name, &bytes).is_err());
+      let choices = Choices {
+         enabled: Some(true),
+         ..Choices::default()
+      };
+      let checked = host.check_for_choices(name, &bytes, &choices).unwrap();
+      assert!(!host.load_checked(
+         name,
+         Source::Bytes(bytes.clone().into()),
+         &bytes,
+         choices,
+         checked,
+         dir.join("storage.json"),
+      ));
+      let info = host.plugin(name).unwrap().info();
+      assert!(info.state.error().is_some());
+      assert_eq!(info.header.version.as_deref(), Some("1.0.0"));
+      assert_eq!(host.code_crc(name), Some(crc32fast::hash(&bytes)));
+      host.unload(name);
+   }
+
+   #[test]
+   fn source_rejects_modified_file() {
+      let dir = std::env::temp_dir().join("sunbird-source-integrity-test");
+      let _ = std::fs::create_dir_all(&dir);
+      let path = dir.join("plugin.wasm");
+      let original = foreign_component("orig");
+      std::fs::write(&path, &original).unwrap();
+      let source = Source::file(path.clone(), &original);
+      assert_eq!(source.read().unwrap().as_ref(), original.as_slice());
+      assert_eq!(source.to_arc().as_deref(), Some(original.as_slice()));
+
+      let replacement = foreign_component("evil");
+      std::fs::write(&path, &replacement).unwrap();
+      let err = source.read().unwrap_err();
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+      assert!(source.to_arc().is_none());
+
+      let _ = std::fs::remove_dir_all(&dir);
    }
 }

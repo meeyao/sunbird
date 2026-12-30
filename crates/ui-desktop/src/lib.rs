@@ -7,21 +7,31 @@
 //!
 //! Each OS implements `DesktopHost`; everything above it is shared here.
 
+#[cfg(windows)] pub mod global_keys;
 #[cfg(target_os = "linux")] mod linux;
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;
+#[cfg(windows)] pub use webview::alt_gr_down;
 #[cfg(windows)] mod windows;
 
 use std::{
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::{
       Arc,
       OnceLock,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
 #[cfg(target_os = "linux")] use linux::Host as Os;
 #[cfg(target_os = "macos")] use macos::Host as Os;
+#[cfg(target_os = "macos")] pub use macos::bundle_info;
 #[cfg(target_os = "macos")] pub use macos::input;
 #[cfg(target_os = "macos")] pub use macos::redraw_windows;
 #[cfg(windows)] use windows::Host as Os;
@@ -46,6 +56,11 @@ pub struct TrayConfig {
    pub plugins_dir:      PathBuf,
    pub on_reload_all:    Option<Arc<dyn Fn() + Send + Sync>>,
    pub on_check_updates: Option<Arc<dyn Fn() + Send + Sync>>,
+   /// Restarts Discord with every plugin off for one start.
+   pub on_safe_restart:  Option<Arc<dyn Fn() + Send + Sync>>,
+   /// Whether the icon shows at start; [`set_tray_icon`] changes it later.
+   /// The hotkeys work either way.
+   pub show_icon:        bool,
 }
 
 /// What the tray menu offers, the same on every OS.
@@ -60,6 +75,7 @@ enum TrayAction {
    CheckUpdates,
    CopyUrl,
    OpenPlugins,
+   SafeRestart,
 }
 
 impl TrayAction {
@@ -71,7 +87,7 @@ impl TrayAction {
          reason = "the Windows menu has its own labels with hotkey hints"
       )
    )]
-   const MENU: [Option<Self>; 7] = [
+   const MENU: [Option<Self>; 9] = [
       Some(Self::OpenDevtools),
       None,
       Some(Self::ReloadAll),
@@ -79,6 +95,8 @@ impl TrayAction {
       None,
       Some(Self::CopyUrl),
       Some(Self::OpenPlugins),
+      None,
+      Some(Self::SafeRestart),
    ];
 
    #[cfg_attr(
@@ -95,6 +113,7 @@ impl TrayAction {
          Self::CheckUpdates => "Check for Updates",
          Self::CopyUrl => "Copy DevTools URL",
          Self::OpenPlugins => "Open Plugins Folder",
+         Self::SafeRestart => "Restart Without Plugins",
       }
    }
 
@@ -109,8 +128,9 @@ impl TrayAction {
       match self {
          Self::OpenDevtools => open_devtools(),
          Self::ReloadAll => {
+            static RELOADING: AtomicBool = AtomicBool::new(false);
             if let Some(reload) = &config.on_reload_all {
-               reload();
+               dispatch_once("sunbird-reload", &RELOADING, || reload());
             }
          },
          Self::CheckUpdates => {
@@ -118,10 +138,16 @@ impl TrayAction {
                check();
             }
          },
+         Self::SafeRestart => {
+            static RESTARTING: AtomicBool = AtomicBool::new(false);
+            if let Some(restart) = &config.on_safe_restart {
+               dispatch_once("sunbird-restart", &RESTARTING, || restart());
+            }
+         },
          Self::CopyUrl => {
-            let url = (config.devtools_url)();
-            if copy(&url).is_ok() {
-               Os::notify("Sunbird", &format!("Copied {url}"));
+            match copy(&(config.devtools_url)()) {
+               Ok(()) => Os::notify("Sunbird", "Copied DevTools URL"),
+               Err(err) => log::warn!("tray: could not copy the DevTools URL: {err}"),
             }
          },
          Self::OpenPlugins => {
@@ -134,12 +160,74 @@ impl TrayAction {
    }
 }
 
+/// What the OS's notifications can show beyond a title and body. Whatever is
+/// missing falls back to Sunbird's own pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotifyCaps {
+   /// Buttons, whose presses reach [`set_notification_handler`]'s handler.
+   pub actions:  bool,
+   /// A progress bar updated in place.
+   pub progress: bool,
+}
+
+/// A notification with buttons. A later one with the same `tag` replaces it,
+/// and a press reaches the handler with the tag and the button's id.
+pub struct Ask<'a> {
+   pub tag:     &'a str,
+   pub title:   &'a str,
+   pub body:    &'a str,
+   /// Each button's id and label.
+   pub buttons: &'a [(&'a str, &'a str)],
+}
+
+/// A progress notification, updated in place by later ones with its `tag`.
+pub struct Progress<'a> {
+   pub tag:      &'a str,
+   pub title:    &'a str,
+   /// What is done so far, like `97 of 230 MB`.
+   pub status:   &'a str,
+   /// From 0 to 1.
+   pub fraction: f32,
+   /// A button's id and label, like a cancel, where the OS shows one beside
+   /// the bar.
+   pub button:   Option<(&'a str, &'a str)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Autostart {
    Disabled,
    Normal,
    /// Start in the system tray on Windows.
    Minimized,
+}
+
+/// Where the pointer is and whether its primary button is held.
+///
+/// Coordinates are in the points GPUI lays out in, from whatever origin the
+/// OS reports: a drag only ever uses the difference between two readings, so
+/// the origin never matters and no window has to be resolved.
+#[derive(Clone, Copy, Debug)]
+pub struct Pointer {
+   pub x:            f32,
+   pub y:            f32,
+   pub primary_down: bool,
+   /// X11 starts a new sequence on a new press or a missed release.
+   #[cfg(target_os = "linux")]
+   pub press: u64,
+}
+
+impl Pointer {
+   /// The pointer while dragging from this press, including its release.
+   /// A later press or a missed release ends the drag at its last held position.
+   #[must_use]
+   pub fn during_drag(self) -> Option<Self> {
+      #[cfg(target_os = "linux")]
+      {
+         SOURCE.get()?(Some(self.press))
+      }
+      #[cfg(not(target_os = "linux"))]
+      pointer()
+   }
 }
 
 /// The OS primitives a desktop backend provides. The defaults are what a
@@ -149,21 +237,67 @@ trait DesktopHost {
       Err(Error::Unsupported)
    }
 
+   /// The pointer now, for dragging an element GPUI gives no move events.
+   /// `None` leaves dragging off rather than guessing a position.
+   fn pointer() -> Option<Pointer> {
+      None
+   }
+
+   /// The pointer from the top left corner of Discord's window, in points.
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      None
+   }
+
+   /// Discord's own window in points, which is what a floating element is
+   /// placed inside. `None` where this OS cannot find it.
+   fn window_size() -> Option<(f32, f32)> {
+      None
+   }
+
    /// Opens a URL or local path with the system handler. Callers have
    /// already checked the URL scheme.
    fn open(_target: &str) -> Result<(), Error> {
       Err(Error::Unsupported)
    }
 
-   /// Asks for a `.js` file with the native picker.
-   fn pick_js_path() -> Option<PathBuf> {
-      None
+   /// A suggested name switches the native picker from Open to Save As.
+   fn pick_path(_pick: &Pick, _save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      Err(Error::Unsupported)
+   }
+
+   /// The secret kept as `name` for `owner`. Blocks, also while the system asks
+   /// the user to unlock its store.
+   fn secret(_owner: &str, _name: &str) -> Result<Option<String>, Error> {
+      Err(Error::Unsupported)
+   }
+
+   /// Keeps `value`, or removes what was kept when `None`. Blocks.
+   fn set_secret(_owner: &str, _name: &str, _value: Option<&str>) -> Result<(), Error> {
+      Err(Error::Unsupported)
    }
 
    fn notify(_title: &str, _body: &str) {}
 
+   fn notify_caps() -> NotifyCaps {
+      NotifyCaps::default()
+   }
+
+   /// Shows `ask`, false when it couldn't.
+   fn ask(_ask: &Ask<'_>) -> bool {
+      false
+   }
+
+   /// Shows or updates `progress`, false when it couldn't.
+   fn progress(_progress: &Progress<'_>) -> bool {
+      false
+   }
+
    /// Starts the tray and hotkeys after [`config`] is set.
    fn start_tray() {}
+
+   /// Adds or removes the tray icon to match [`tray_icon_shown`], from any
+   /// thread without waiting.
+   fn sync_tray_icon() {}
 
    /// Shows a native warning box and waits until it is dismissed.
    fn alert(_title: &str, _body: &str) {}
@@ -188,6 +322,18 @@ trait DesktopHost {
    fn claim_links() -> Result<(), Error> {
       Err(Error::Unsupported)
    }
+
+   /// Makes Discord's own start-at-login entry start it through
+   /// [`Self::launcher`].
+   fn claim_startup() -> Result<(), Error> {
+      Err(Error::Unsupported)
+   }
+
+   /// Shows the image at `icon` as the app's icon, or the install's own for
+   /// `None`.
+   fn set_app_icon(_icon: Option<&Path>) -> Result<(), Error> {
+      Err(Error::Unsupported)
+   }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -202,18 +348,38 @@ fn config() -> Option<&'static TrayConfig> {
    CONFIG.get()
 }
 
+/// Whether the user wants the tray icon. Backends read it each time they
+/// add or remove the icon, so racing changes end on the last one.
+static TRAY_ICON: AtomicBool = AtomicBool::new(true);
+
+#[cfg_attr(
+   not(any(windows, target_os = "linux", target_os = "macos")),
+   allow(dead_code, reason = "no tray backend on this target")
+)]
+fn tray_icon_shown() -> bool {
+   TRAY_ICON.load(Ordering::Acquire)
+}
+
 /// Starts the desktop system tray icon, which opens `DevTools`.
 pub fn start_tray(config: TrayConfig) {
+   TRAY_ICON.store(config.show_icon, Ordering::Release);
    let _ = CONFIG.set(config);
    Os::start_tray();
 }
 
+/// Shows or hides the tray icon (the menu bar icon on macOS) without a
+/// restart. Never waits, so Discord's UI thread may call it.
+pub fn set_tray_icon(shown: bool) {
+   TRAY_ICON.store(shown, Ordering::Release);
+   Os::sync_tray_icon();
+}
+
 /// The `DevTools` shortcut as Sunbird's pages name it: Command on macOS, where
-/// Control-Shift-C would be out of place, Control elsewhere.
+/// Control-Shift-X would be out of place, Control elsewhere.
 pub const DEVTOOLS_SHORTCUT: &str = if cfg!(target_os = "macos") {
-   "Cmd+Shift+C"
+   "Cmd+Shift+X"
 } else {
-   "Ctrl+Shift+C"
+   "Ctrl+Shift+X"
 };
 
 /// A letter or digit pressed with Control or Alt while Discord's main window
@@ -243,18 +409,57 @@ fn take_shortcut(shortcut: Shortcut) -> bool {
       .is_some_and(|handler| handler(shortcut))
 }
 
-/// Opens the Sunbird `DevTools` / Runtime Console in the default browser
-/// ([`DEVTOOLS_SHORTCUT`] while Discord Phoenix is focused).
-pub fn open_devtools() {
-   if let Some(config) = config() {
-      open_page(&(config.devtools_url)());
+static TAKE_F1: AtomicBool = AtomicBool::new(false);
+
+/// Has the platform key hooks drop F1 before Discord sees it while `on`.
+pub fn take_f1(on: bool) {
+   TAKE_F1.store(on, Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn f1_taken() -> bool {
+   TAKE_F1.load(Ordering::Relaxed)
+}
+
+/// Menu and shortcut callbacks must not wait for the work or queue another
+/// copy while the last one is still running.
+fn dispatch_once(name: &str, busy: &'static AtomicBool, work: impl FnOnce() + Send + 'static) {
+   if busy.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   if let Err(err) = std::thread::Builder::new()
+      .name(name.to_owned())
+      .spawn(move || {
+         work();
+         busy.store(false, Ordering::Release);
+      })
+   {
+      busy.store(false, Ordering::Release);
+      log::warn!("{name}: {err}");
    }
 }
 
-fn open_page(url: &str) {
-   if let Err(err) = open_url(url) {
-      log::warn!("desktop ui: could not open {url}: {err}");
+/// Opens the Sunbird `DevTools` / Runtime Console in the default browser
+/// ([`DEVTOOLS_SHORTCUT`] while Discord Phoenix is focused).
+pub fn open_devtools() {
+   let Some(config) = config() else { return };
+   let open = || {
+      let url = (config.devtools_url)();
+      #[cfg(windows)]
+      let result = validate_url(&url).and_then(|()| windows::shell_open(&url));
+      #[cfg(not(windows))]
+      let result = open_url(&url);
+      if let Err(err) = result {
+         log::warn!("desktop ui: could not open DevTools: {err}");
+      }
+   };
+   #[cfg(windows)]
+   {
+      static OPENING: AtomicBool = AtomicBool::new(false);
+      dispatch_once("sunbird-devtools", &OPENING, open);
    }
+   #[cfg(not(windows))]
+   open();
 }
 
 /// Copies `text` to the system clipboard.
@@ -262,11 +467,131 @@ pub fn copy(text: &str) -> Result<(), Error> {
    Os::copy(text)
 }
 
-/// Opens the native OS file picker for choosing a `.js` plugin bundle to
+/// What a native file picker asks for.
+pub struct Pick {
+   pub title:      &'static str,
+   /// The filter's name, shown beside its patterns.
+   pub label:      &'static str,
+   /// Extensions without their dot, the first being the default.
+   pub extensions: &'static [&'static str],
+}
+
+impl Pick {
+   pub const PLUGIN: Self = Self {
+      title:      "Install Sunbird Plugin (.js, .wasm)",
+      label:      "Sunbird Plugins",
+      extensions: &["js", "wasm"],
+   };
+   pub const THEME: Self = Self {
+      title:      "Import Theme (.css, .json, .zip) or Icon Pack (.json)",
+      label:      "Themes and Icon Packs",
+      // The macOS panel has no All Files fallback. Keep extensionless imports selectable.
+      extensions: if cfg!(target_os = "macos") { &[] } else { &["css", "json", "zip"] },
+   };
+   pub const PLUGIN_LIST: Self = Self {
+      title:      "Import Sunbird Plugin List (.json)",
+      label:      "Plugin Lists",
+      extensions: &["json"],
+   };
+   /// Any file, for a plugin command that takes one.
+   pub const ANY: Self = Self {
+      title:      "Choose a File for the Command",
+      label:      "All Files",
+      extensions: &[],
+   };
+
+   /// `*.js`-style patterns for the extensions.
+   #[cfg_attr(
+      not(any(target_os = "linux", windows)),
+      expect(
+         dead_code,
+         reason = "only the Linux and Windows pickers take glob patterns"
+      )
+   )]
+   fn patterns(&self) -> Vec<String> {
+      if self.extensions.is_empty() {
+         return vec!["*".to_owned()];
+      }
+      self.extensions.iter().map(|ext| format!("*.{ext}")).collect()
+   }
+}
+
+/// Opens the native OS file picker for one file matching `pick`.
+#[must_use]
+pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
+   Os::pick_path(pick, None).ok().flatten()
+}
+
+/// Asks where to save a new file. Blocks until the user chooses or cancels.
+pub fn save_path(suggested: &str) -> Result<Option<PathBuf>, Error> {
+   let pick = Pick {
+      title: "Save As",
+      ..Pick::ANY
+   };
+   Os::pick_path(&pick, Some(suggested))
+}
+
+/// The secret kept as `name` for `owner` in the user's keyring. Both hold only
+/// ASCII letters, digits, `-` and `_`. Blocks.
+pub fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+   Os::secret(owner, name)
+}
+
+/// Keeps `value` there, or removes what was kept when `None`. Blocks.
+pub fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+   Os::set_secret(owner, name, value)
+}
+
+/// The pointer now, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn pointer() -> Option<Pointer> {
+   Os::pointer()
+}
+
+/// The pointer from the top left corner of Discord's window, or `None` where
+/// this OS has no reader.
+#[must_use]
+pub fn pointer_in_window() -> Option<(f32, f32)> {
+   Os::pointer_in_window()
+}
+
+/// Whether this OS can answer [`pointer`] at all: Linux only once the
+/// runtime handed in its reader.
+#[must_use]
+pub fn has_pointer() -> bool {
+   cfg!(any(windows, target_os = "macos")) || SOURCE.get().is_some()
+}
+
+/// What answers [`pointer`] on Linux, where neither this crate nor GPUI has a
+/// reader of its own. The runtime hooks libwayland-client and libxcb for its
+/// shortcuts and keeps the pointer from the same events, so it hands that
+/// reader in rather than this crate linking a display library.
+/// A press asks for its drag endpoint, while None asks for the live pointer.
+type PointerSource = fn(Option<u64>) -> Option<Pointer>;
+static SOURCE: OnceLock<PointerSource> = OnceLock::new();
+
+/// Sets what [`pointer`] answers on Linux. Only the first source counts, and
+/// every other OS asks its own API and ignores it.
+pub fn set_pointer_source(source: PointerSource) {
+   let _ = SOURCE.set(source);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pointer_source() -> Option<Pointer> {
+   SOURCE.get()?(None)
+}
+
+/// Discord's own window in points, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn window_size() -> Option<(f32, f32)> {
+   Os::window_size()
+}
+
+/// Opens the native OS file picker for choosing a `.js` or `.wasm` plugin to
 /// install (`(file_name, bytes)`).
 #[must_use]
-pub fn pick_js_file() -> Option<(String, Vec<u8>)> {
-   let path = Os::pick_js_path()?;
+pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
+   let path = pick_path(&Pick::PLUGIN)?;
    let name = path.file_name()?.to_string_lossy().into_owned();
    let bytes = std::fs::read(&path).ok()?;
    Some((name, bytes))
@@ -274,13 +599,26 @@ pub fn pick_js_file() -> Option<(String, Vec<u8>)> {
 
 /// Opens `url` in the system's default browser / handler.
 pub fn open_url(url: &str) -> Result<(), Error> {
-   if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
-   {
-      return Err(Error::Platform {
-         message: format!("refusing to open non-web URL: {url}"),
-      });
-   }
+   validate_url(url)?;
    Os::open(url)
+}
+
+fn validate_url(url: &str) -> Result<(), Error> {
+   let starts = |prefix: &str| {
+      url.get(..prefix.len())
+         .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+   };
+   if starts("https://")
+      || starts("http://")
+      || starts("discord://")
+      || starts("magnet:?") && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+   {
+      Ok(())
+   } else {
+      Err(Error::Platform {
+         message: "refusing to open non-web URL".to_owned(),
+      })
+   }
 }
 
 type InApp = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
@@ -327,6 +665,66 @@ pub fn claim_links() -> Result<(), Error> {
    Os::claim_links()
 }
 
+/// Makes Discord's own "open on startup" switch start Discord with Sunbird.
+pub fn claim_startup() -> Result<(), Error> {
+   Os::claim_startup()
+}
+
+/// Shows the image at `icon` as the app's icon, or the install's own for
+/// `None`, wherever this OS lets a running app change it.
+///
+/// On macOS that is this run's Dock tile, from any image `AppKit` reads; the
+/// launcher draws the bundle itself from its next start. On Windows it is an
+/// `.ico` for Discord's windows and for every shortcut that starts the
+/// launcher. On Linux it is a PNG for the menu entries the installer wrote,
+/// which is where desktops take a window's icon from.
+pub fn set_app_icon(icon: Option<&Path>) -> Result<(), Error> {
+   Os::set_app_icon(icon)
+}
+
+static NOTIFICATION_HANDLER: OnceLock<fn(&str, &str)> = OnceLock::new();
+
+/// Sets what runs when a button of an [`ask`] or [`progress`] notification is
+/// pressed, with its tag and the button's id, on a thread of its own.
+pub fn set_notification_handler(handler: fn(&str, &str)) {
+   let _ = NOTIFICATION_HANDLER.set(handler);
+}
+
+/// Hands a press to the handler off the thread the OS delivered it on.
+#[cfg_attr(
+   not(any(windows, target_os = "linux")),
+   expect(dead_code, reason = "no backend with buttons on this target")
+)]
+fn pressed(tag: &str, button: &str) {
+   log::info!("[notification] {tag}: {button}");
+   if let Some(&handler) = NOTIFICATION_HANDLER.get() {
+      let (tag, button) = (tag.to_owned(), button.to_owned());
+      let _ = std::thread::Builder::new()
+         .name("sunbird-notification".to_owned())
+         .spawn(move || handler(&tag, &button));
+   }
+}
+
+/// What this OS's notifications can show beyond a title and body.
+#[must_use]
+pub fn notify_caps() -> NotifyCaps {
+   Os::notify_caps()
+}
+
+/// Shows a notification with buttons, false when the OS can't (see
+/// [`notify_caps`]), and the caller falls back to its own page.
+#[must_use]
+pub fn ask(ask: &Ask<'_>) -> bool {
+   log::info!("[ask] {}: {}", ask.title, ask.body);
+   Os::notify_caps().actions && Os::ask(ask)
+}
+
+/// Shows or updates a progress notification, false when the OS can't.
+#[must_use]
+pub fn progress(progress: &Progress<'_>) -> bool {
+   Os::notify_caps().progress && Os::progress(progress)
+}
+
 /// Shows a short desktop toast / notification message.
 pub fn toast(message: &str) {
    log::info!("[toast] {message}");
@@ -361,12 +759,40 @@ mod tests {
    fn rejects_unsafe_url_schemes() {
       assert!(open_url("file:///C:/Windows/notepad.exe").is_err());
       assert!(open_url("javascript:alert(1)").is_err());
+      assert!(validate_url("HTTPS://example.invalid").is_ok());
+      assert!(validate_url("magnet:?bad arg").is_err());
+      assert!(
+         !open_url("file:///private")
+            .unwrap_err()
+            .to_string()
+            .contains("private")
+      );
+   }
+
+   #[test]
+   fn skips_repeated_actions_while_busy() {
+      use std::sync::mpsc;
+
+      static BUSY: AtomicBool = AtomicBool::new(false);
+      let (done, wait) = mpsc::channel();
+      let (release, blocked) = mpsc::channel();
+      dispatch_once("first", &BUSY, move || {
+         blocked.recv().unwrap();
+         done.send(()).unwrap();
+      });
+      let (tx, rx) = mpsc::channel();
+      dispatch_once("second", &BUSY, move || tx.send(()).unwrap());
+      assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+      release.send(()).unwrap();
+      wait
+         .recv_timeout(std::time::Duration::from_secs(5))
+         .unwrap();
    }
 
    #[test]
    fn tray_menu_lists_every_action_once() {
       let actions = TrayAction::MENU.iter().flatten().collect::<Vec<_>>();
-      assert_eq!(actions.len(), 5);
+      assert_eq!(actions.len(), 6);
       for (at, action) in actions.iter().enumerate() {
          assert!(!actions[at + 1..].contains(action));
          assert_ne!(action.label(), "");

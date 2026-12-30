@@ -3,22 +3,27 @@
 //!
 //! All patches are build-independent anchor lookups run from [`crate::prepare`]
 //! before Discord's threads:
-//! 1. `is_page_visible`'s range guard (`pages 9..=24`) is lowered to `9..=23`,
-//!    so page 24 (`Other -> Phoenix`) falls through to `return true` and shows
-//!    with Discord's own label and content.
+//! 1. `is_page_visible`'s range guard (`pages 9..=24`, `9..=25` on 2.0.101321)
+//!    is lowered by one, so the last page (`Other -> Phoenix`) falls through to
+//!    `return true` and shows with Discord's own label and content.
 //! 2. The sidebar's entry push gets a **Sunbird Settings** category with native
 //!    rows built by Log Out's constructor, inserted after Experience, and
-//!    `host::section` (the one loader of `account-loading`) draws
-//!    [`gpui::render_sunbird_page`] instead of the active page while Sunbird is
-//!    open.
-//! 3. Discord's page-changed handler, which the page setters a sidebar row runs
-//!    call after storing the page (even when it stays the same), closes
-//!    Sunbird, so any sidebar row leaves it.
+//!    `host::section` (the one loader of the Privacy and Notifications pages'
+//!    loading ids) draws [`gpui::render_sunbird_page`] instead of the active
+//!    page while Sunbird is open.
+//! 3. A Sunbird row selects page 24 (`Other -> Phoenix`) through Discord's page
+//!    setter, which draws through `host::section` where 2.0.100825's Account
+//!    pages draw through their own view. A click has no `HostState` to hand the
+//!    setter, so the sidebar render it redraws, which Discord runs inside
+//!    `HostState`'s update with its `Context`, calls it.
+//! 4. Discord's page-changed handler closes Sunbird on every page change but
+//!    that one, and the select every sidebar row's click runs with its page
+//!    (the one already shown too) closes it first. Settings select Account each
+//!    time they open, which closes Sunbird too.
 //!
-//! The active page byte is never written: no page id is free (every value in
-//! `0..30` is a real page, and over a thousand sites read the byte). While
+//! Sunbird never writes the page byte itself; only Discord's setter does. While
 //! Sunbird is open, the sidebar's selected-page map answers no page during the
-//! sidebar's render instead, so the last page's row deselects.
+//! sidebar's render, so page 24's row deselects.
 //!
 //! A build where the sidebar's rows or the handler don't decode falls back to
 //! taking page 24 over, relabeled `Sunbird` in place.
@@ -34,6 +39,7 @@ use std::{
       OnceLock,
       atomic::{
          AtomicBool,
+         AtomicU8,
          AtomicU16,
          AtomicUsize,
          Ordering,
@@ -45,7 +51,10 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::{
    Found,
    index::Isa,
-   locate::settings as locate,
+   locate::{
+      settings as locate,
+      vec_push::VecPush,
+   },
 };
 
 use crate::gpui::{
@@ -55,11 +64,16 @@ use crate::gpui::{
    Scratch,
    SharedString,
    Tab,
+   VecPusher,
 };
 
-/// The last flag-gated settings page, `Other -> Phoenix` (`24`, from `sub #9;
-/// cmp #0xf`), which the fallback takes over.
-const PHOENIX_PAGE: u8 = 24;
+/// The last flag-gated settings page, `Other -> Phoenix` (24 up to 2.0.100825,
+/// 25 on 2.0.101321), which the fallback takes over.
+static PHOENIX_PAGE: AtomicU8 = AtomicU8::new(0);
+
+fn phoenix_page() -> u8 {
+   PHOENIX_PAGE.load(Ordering::Acquire)
+}
 
 /// The largest sidebar entry and click closure Sunbird's row is built in.
 const MAX_ENTRY: usize = 0x200;
@@ -69,7 +83,7 @@ const MAX_CLOSURE: usize = 0x40;
 const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
 const SECTION_TEXT: &CStr = c"Sunbird Settings";
 
-/// `host::section` and the sidebar render share this shape.
+/// `host::section`'s render shape.
 type RenderFn = unsafe extern "C" fn(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
@@ -79,8 +93,51 @@ type RenderFn = unsafe extern "C" fn(
    cx: *mut c_void,
 ) -> *mut RawAnyElement;
 
+/// `host::section` inlined into its profiler span's closure, the shape
+/// [`locate::SectionArgs::Packed`] names.
+type PackedRenderFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   span: u32,
+   args: *const PackedArgs,
+) -> *mut RawAnyElement;
+
+#[repr(C)]
+struct PackedArgs {
+   host_state:  *mut c_void,
+   host_data:   *mut c_void,
+   host_vtable: *const c_void,
+   window:      *mut c_void,
+   cx:          *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+enum OrigSection {
+   Direct(RenderFn),
+   Packed(PackedRenderFn),
+}
+
+/// The settings sidebar render takes no host vtable, so `window` is the fourth
+/// slot and `cx` is the fifth.
+type SidebarFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   host_state: *mut c_void,
+   host_data: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> *mut RawAnyElement;
+
+const SIDEBAR_ARGS: usize = 5;
+
 /// `fn(&mut HostState, &mut Context)`. Its result, if any, passes through.
 type PageChangedFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+
+/// Discord's page setter, see [`locate::PageSelect::setter`].
+type SetterFn = unsafe extern "C" fn(state: *mut c_void, page: u8, cx: *mut c_void);
+
+/// A sidebar row's select, see [`locate::PageSelect::select`]. It reads three
+/// arguments; the detour forwards a spare register too, and the page's whole
+/// register.
+type SelectFn = unsafe extern "C" fn(*mut c_void, usize, *mut c_void, usize) -> usize;
 
 /// The sidebar's selected-page map, `fn(page) -> page`.
 type SelectedFn = unsafe extern "C" fn(u8) -> u8;
@@ -108,7 +165,7 @@ struct Untranslated {
    zero: usize,
 }
 
-/// The settings header's render on arm64, see
+/// The settings header's render on arm64, or 2.0.100825's title helper, see
 /// [`locate::SettingsTitle::header`]. It reads up to four arguments, so the
 /// detour forwards four, or the render gets whatever the detour left in `x3`.
 type HeaderFn = unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> *mut c_void;
@@ -200,6 +257,8 @@ thread_local! {
    // Category constructors run just before their entries are pushed.
    static AFTER_EXPERIENCE: Cell<bool> = const { Cell::new(false) };
    static NEXT_CATEGORY: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
+   // Set while Sunbird runs the page setter, whose page change keeps it open.
+   static SELECTING: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Group {
@@ -207,8 +266,11 @@ struct Group {
    after:     usize,
    kind:      usize,
    separator: u32,
-   icons:     [u16; 4],
-   clicks:    [RcFnVtbl; 4],
+   icons:     [u16; 5],
+   clicks:    [RcFnVtbl; 5],
+   /// The inlined push and the `Vec`'s offset from the category entry, where
+   /// the sidebar has no push to hook.
+   inline:    Option<(VecPusher, isize)>,
 }
 
 pub fn has_sidebar_pages() -> bool {
@@ -227,9 +289,11 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 /// Whether the Sunbird entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
-static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
+/// Another Sunbird page was picked while one shows, not drawn yet.
+static SWAPPED: AtomicBool = AtomicBool::new(false);
+static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
-static ORIG_SIDEBAR: OnceLock<RenderFn> = OnceLock::new();
+static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
 static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
 static TITLE: OnceLock<Title> = OnceLock::new();
 static ORIG_HEADER: OnceLock<HeaderFn> = OnceLock::new();
@@ -240,9 +304,15 @@ static UNSELECT: AtomicBool = AtomicBool::new(false);
 static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
 static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
+static SETTER: OnceLock<SetterFn> = OnceLock::new();
+static ORIG_SELECT: OnceLock<SelectFn> = OnceLock::new();
+/// A Sunbird row was clicked and page 24 is still to be selected.
+static PENDING: AtomicBool = AtomicBool::new(false);
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// [`locate::SettingsTitle::state_arg`].
 static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
+/// [`locate::SettingsTitle::takes_page`].
+static HEADER_TAKES_PAGE: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`install`] hooked the section render that draws Sunbird's page.
 pub fn hooked() -> bool {
@@ -252,11 +322,11 @@ pub fn hooked() -> bool {
 /// Shows page 24, hooks `host::section`, and adds the Sunbird entry, or takes
 /// page 24 over where the entry can't be added.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   patch_page_visibility(image, ix);
-   if !gpui::locate(ix) {
+   if !patch_page_visibility(image, ix) || !gpui::locate(ix) {
       return;
    }
    gpui::locate_select(ix);
+   gpui::hosted::locate(ix);
    let Some(page_offset) = hook_section(
       image,
       crate::located::get("locate::settings_section", || locate::settings_section(ix)),
@@ -265,7 +335,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
-      log::info!("desktop settings: Sunbird has its own entry, page {PHOENIX_PAGE} stays Phoenix");
+      log::info!(
+         "desktop settings: Sunbird has its own entry, page {} stays Phoenix",
+         phoenix_page()
+      );
    } else {
       relabel(image, ix);
    }
@@ -292,8 +365,8 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    // SAFETY: exact-length string patches from `prepare`, before Discord's
-   // threads run. The id ends in the suffix, so it becomes `DESKTOP_SUNBIRD` or
-   // `SUNBIRD`.
+   // threads run. The id holds the suffix, so it becomes `DESKTOP_SUNBIRD`,
+   // `DESKTOP_SUNBIRD_DEV` or `SUNBIRD`.
    let written = unsafe {
       image
          .write_code(label.name, NAME)
@@ -302,25 +375,36 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match written {
       Ok(()) => {
          let _ = MODE.set(Mode::TakeOver);
-         log::info!("desktop settings: page {PHOENIX_PAGE} is Sunbird");
+         log::info!("desktop settings: page {} is Sunbird", phoenix_page());
       },
       Err(err) => log::warn!("desktop settings: relabel failed: {err}"),
    }
 }
 
-fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let Some(guards) = found(crate::located::get("locate::settings_visibility", || {
+/// Shows the last gated page and records it as [`PHOENIX_PAGE`]. False when
+/// the guard is not found, since the page is unknown then.
+fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
+   let guards = crate::located::get("locate::settings_visibility", || {
       locate::settings_visibility(ix)
-   })) else {
-      return;
+   });
+   if guards.is_err()
+      && let Ok(tree) = crate::located::get("locate::settings_visibility_tree", || {
+         locate::settings_visibility_tree(ix)
+      })
+   {
+      return show_tree_page(image, &tree);
+   }
+   let Some(guards) = found(guards) else {
+      return false;
    };
-   // Tightening `cmp r8d, 0xf` -> `0x0e` excludes page 24 (`24 - 9 = 15`) from
-   // the gated switch so `is_page_visible(24)` returns `true` unconditionally.
+   // Lowering the span by one leaves the last page out of the gated switch,
+   // so `is_page_visible` returns `true` for it unconditionally.
    for guard in guards {
+      PHOENIX_PAGE.store(guard.page(), Ordering::Release);
       let written = if let Isa::X86_64 { .. } = Isa::HOST {
          // SAFETY: single-byte immediate patch in `.text` executed from
          // `DllMain`.
-         unsafe { image.write_code(guard.imm8(), &[0x0E]) }
+         unsafe { image.write_code(guard.imm8(), &[guard.span - 1]) }
       } else {
          let Some(cmp) = image.read_u32(guard.cmp) else {
             log::warn!(
@@ -329,30 +413,66 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
             );
             continue;
          };
-         let lowered = locate::VisibilityGuard::lowered(cmp).to_le_bytes();
+         let lowered = guard.lowered(cmp).to_le_bytes();
          // SAFETY: one-instruction patch from `prepare`, before Discord's
          // threads run.
          unsafe { image.write_code(guard.cmp, &lowered) }
       };
       match written {
-         Ok(()) => log::info!("desktop settings: page 24 visible @ {:#x}", guard.cmp),
+         Ok(()) => {
+            log::info!(
+               "desktop settings: page {} visible @ {:#x}",
+               guard.page(),
+               guard.cmp
+            );
+         },
          Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
       }
    }
+   true
+}
+
+/// [`patch_page_visibility`] for an `is_page_visible` compiled as a compare
+/// tree, whose branches past the last gated page's test now always reach
+/// "visible".
+fn show_tree_page(image: &Image<'static>, tree: &locate::VisibilityTree) -> bool {
+   PHOENIX_PAGE.store(tree.page, Ordering::Release);
+   // SAFETY: each patch is one aligned arm64 branch, written from `prepare`
+   // before Discord's threads run.
+   match unsafe { phoenix_sigs::locate::apply_all(image, &tree.patches, true) } {
+      Ok(()) => log::info!("desktop settings: page {} visible", tree.page),
+      Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
+   }
+   true
 }
 
 /// Hooks `host::section` and returns the active page's offset in its state.
 fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Option<usize> {
+   const FAILED: &str = "desktop settings: section hook failed";
    let section = found(section)?;
-   // SAFETY: runs from `prepare` before Discord's threads; `section_detour`
-   // matches `host::section`'s 6-argument sret ABI.
+   // SAFETY: runs from `prepare` before Discord's threads, and each detour
+   // matches the ABI the locator read off the render.
    let orig = unsafe {
-      crate::hook_sret::<RenderFn>(
-         image,
-         section.func,
-         section_detour as *const () as usize,
-         "desktop settings: section hook failed",
-      )
+      match section.args {
+         locate::SectionArgs::Direct => {
+            crate::hook_sret::<RenderFn>(
+               image,
+               section.func,
+               section_detour as *const () as usize,
+               FAILED,
+            )
+            .map(OrigSection::Direct)
+         },
+         locate::SectionArgs::Packed => {
+            crate::hook_sret::<PackedRenderFn>(
+               image,
+               section.func,
+               packed_section_detour as *const () as usize,
+               FAILED,
+            )
+            .map(OrigSection::Packed)
+         },
+      }
    }?;
    let _ = ORIG_SECTION.set(orig);
    PAGE_OFFSET.store(section.page_offset, Ordering::Release);
@@ -392,6 +512,7 @@ fn sidebar_group(
       page_clicked::<1> as *const c_void,
       page_clicked::<2> as *const c_void,
       page_clicked::<3> as *const c_void,
+      page_clicked::<4> as *const c_void,
    ];
    Some(Group {
       heading,
@@ -400,6 +521,8 @@ fn sidebar_group(
       separator: group.separator,
       icons: group.icons,
       clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
+      // SAFETY: the push the locator decoded in this image.
+      inline: group.list.map(|list| (unsafe { VecPusher::new(rows.push) }, list)),
    })
 }
 
@@ -421,10 +544,10 @@ fn install_entry(
    ) else {
       return false;
    };
-   if rows.entry_size > MAX_ENTRY {
+   if rows.push.size() > MAX_ENTRY {
       log::warn!(
          "desktop settings: sidebar entries are {:#x} bytes",
-         rows.entry_size
+         rows.push.size()
       );
       return false;
    }
@@ -439,14 +562,27 @@ fn install_entry(
       log::warn!("desktop settings: Log Out's click captures {size:#x} bytes");
       return false;
    }
-   let (Some(_), Some(_), Some(row)) = (
-      found(ix.hookable(rows.push)),
+   let push = match rows.push {
+      VecPush::Function { push, .. } => found(ix.hookable(push)).map(|_| Some(push)),
+      VecPush::Inline { .. } => Some(None),
+   };
+   let (Some(push), Some(_), Some(row), Some(pages)) = (
+      push,
       found(ix.hookable(changed)),
       found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
+      found(crate::located::get("locate::settings_page_select", || {
+         locate::settings_page_select(ix, page_offset, changed)
+      })),
    ) else {
       return false;
    };
+   // SAFETY: the setter the locator decoded, `fn(state, page, cx)`.
+   let _ = SETTER.set(unsafe { std::mem::transmute::<usize, SetterFn>(pages.setter) });
    let group = sidebar_group(image, ix, &rows, size, align);
+   if push.is_none() && group.as_ref().is_none_or(|group| group.inline.is_none()) {
+      log::warn!("desktop settings: the sidebar inlines its push and its categories don't decode");
+      return false;
+   }
    let _ = ROWS.set(Rows {
       // SAFETY: the constructor the locator decoded, called with its out
       // pointer first as `RowFn` has it.
@@ -470,20 +606,23 @@ fn install_entry(
       return false;
    };
    let _ = ORIG_PAGE_CHANGED.set(orig);
-   // SAFETY: as above; the detour has the push's `fn(list, entry)` ABI.
-   let Some(orig) = (unsafe {
-      crate::hook::<PushFn>(
-         image,
-         rows.push,
-         push_detour as *const () as usize,
-         "desktop settings: sidebar push hook failed",
-      )
-   }) else {
-      return false;
-   };
-   let _ = ORIG_PUSH.set(orig);
+   hook_select(image, ix, pages.select);
+   if let Some(push) = push {
+      // SAFETY: as above; the detour has the push's `fn(list, entry)` ABI.
+      let Some(orig) = (unsafe {
+         crate::hook::<PushFn>(
+            image,
+            push,
+            push_detour as *const () as usize,
+            "desktop settings: sidebar push hook failed",
+         )
+      }) else {
+         return false;
+      };
+      let _ = ORIG_PUSH.set(orig);
+   }
    log::info!(
-      "desktop settings: hooked sidebar push @ {:#x}, page changes @ {changed:#x}",
+      "desktop settings: sidebar push {:x?}, page changes @ {changed:#x}",
       rows.push
    );
    if !hook_unselect(image, ix, &rows) {
@@ -492,6 +631,27 @@ fn install_entry(
       log::warn!("desktop settings: the active page's title stays beside Sunbird");
    }
    true
+}
+
+/// Has the select every sidebar row's click runs close Sunbird, so page 24's
+/// own row, which changes no page under Sunbird, closes it too.
+fn hook_select(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, select: usize) {
+   if found(ix.hookable(select)).is_none() {
+      log::warn!("desktop settings: page 24's own row stays under Sunbird");
+      return;
+   }
+   // SAFETY: runs from `prepare` before Discord's threads; the detour forwards
+   // the select's three argument registers and a spare one.
+   if let Some(orig) = unsafe {
+      crate::hook::<SelectFn>(
+         image,
+         select,
+         select_detour as *const () as usize,
+         "desktop settings: row select hook failed",
+      )
+   } {
+      let _ = ORIG_SELECT.set(orig);
+   }
 }
 
 /// Has the pane's title name Sunbird while it is open: x86 sends the header's
@@ -559,6 +719,7 @@ fn hook_header(
       )
    }?;
    HEADER_STATE_ARG.store(title.state_arg, Ordering::Release);
+   HEADER_TAKES_PAGE.store(title.takes_page, Ordering::Release);
    let _ = ORIG_HEADER.set(header);
    Some(name)
 }
@@ -569,26 +730,48 @@ fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
    // name.
    const HASH: u64 = 0x5355_4E42_4952_4400;
    let tab = gpui::selected_tab();
-   let key = tab.id();
-   let name = tab.title();
+   // SAFETY: `sret` is the caller's slot for a page's name, which translate
+   // fills with the same type.
+   unsafe { translate(title, sret, tab.id(), HASH + tab as u64, tab.title()) }
+}
 
+/// Fills `sret` with the text of `key`, or `english` when the language
+/// Discord shows has none.
+///
+/// # Safety
+///
+/// `sret` is writable for a `SharedString`.
+unsafe fn translate(
+   title: &Title,
+   sret: *mut c_void,
+   key: &'static str,
+   hash: u64,
+   english: &'static str,
+) -> *mut c_void {
    let default = Untranslated {
-      text: name.as_ptr(),
-      len:  name.len(),
+      text: english.as_ptr(),
+      len:  english.len(),
       one:  1,
       zero: 0,
    };
-   // SAFETY: `sret` is the caller's slot for a page's name, which translate
-   // fills with the same type; the key and default are static.
-   unsafe {
-      (title.translate)(
-         sret,
-         key.as_ptr(),
-         key.len(),
-         HASH + tab as u64,
-         &raw const default,
-      )
-   }
+   // SAFETY: the caller's `sret`; the key and default are static.
+   unsafe { (title.translate)(sret, key.as_ptr(), key.len(), hash, &raw const default) }
+}
+
+/// Discord's text for `key`, whose `xxh64` is `hash`, in the language it
+/// shows, `None` when translate didn't decode. What an `Arc` answer holds is
+/// never freed, so callers keep it.
+pub fn translated(key: &'static str, hash: u64, english: &'static str) -> Option<String> {
+   let title = TITLE.get()?;
+   let mut text = SharedString::from_static("");
+   // SAFETY: `text` is a `SharedString`, read back right after.
+   let (at, len) = unsafe {
+      translate(title, (&raw mut text).cast(), key, hash, english);
+      SharedString::text_at((&raw const text).cast())
+   }?;
+   // SAFETY: `text` lives and holds `len` bytes at `at`.
+   let text = unsafe { std::slice::from_raw_parts(at, len) };
+   String::from_utf8(text.to_vec()).ok()
 }
 
 /// The header's call of the page-name function for its title.
@@ -625,14 +808,25 @@ unsafe extern "C" fn header_detour(
    let Some(orig) = ORIG_HEADER.get().copied() else {
       return sret;
    };
-   let state = [a0, a1, a2, a3]
+   let arg = [a0, a1, a2, a3]
       .get(HEADER_STATE_ARG.load(Ordering::Acquire))
-      .map_or(ptr::null_mut(), |&arg| ptr::with_exposed_provenance_mut::<u8>(arg));
-   if OPEN.load(Ordering::Acquire) && !state.is_null() {
-      // SAFETY: `state` is Discord's live settings state, which holds the
-      // active page byte at the offset `host::section` reads it at.
-      let page = unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
-      TITLE_PAGE.store(u16::from(page), Ordering::Release);
+      .copied();
+   if OPEN.load(Ordering::Acquire)
+      && let Some(arg) = arg
+   {
+      let page = if HEADER_TAKES_PAGE.load(Ordering::Acquire) {
+         // The page arrives in the low byte of its register.
+         Some(arg.to_le_bytes()[0])
+      } else {
+         let state = ptr::with_exposed_provenance_mut::<u8>(arg);
+         // SAFETY: a non-null `state` is Discord's live settings state, which
+         // holds the active page byte at the offset `host::section` reads it
+         // at.
+         (!state.is_null()).then(|| unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) })
+      };
+      if let Some(page) = page {
+         TITLE_PAGE.store(u16::from(page), Ordering::Release);
+      }
    }
    // SAFETY: forwards all arguments verbatim to the original render.
    let out = unsafe { orig(sret, a0, a1, a2, a3) };
@@ -650,13 +844,17 @@ fn hook_unselect(
    let Some(_) = found(ix.hookable(rows.sidebar)) else {
       return false;
    };
+   if let Some(args) = rows.sidebar_args.filter(|&args| args > SIDEBAR_ARGS) {
+      log::warn!("desktop settings: the sidebar takes {args} arguments");
+      return false;
+   }
    if !hook_selected(image, ix, rows) {
       return false;
    }
    // SAFETY: runs from `prepare` before Discord's threads; the sidebar render
-   // has `host::section`'s ABI.
+   // takes `(sret, state, data, window, cx)`.
    let Some(orig) = (unsafe {
-      crate::hook_sret::<RenderFn>(
+      crate::hook_sret::<SidebarFn>(
          image,
          rows.sidebar,
          sidebar_detour as *const () as usize,
@@ -735,22 +933,30 @@ unsafe extern "C" fn sidebar_detour(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
    host_data: *mut c_void,
-   host_vtable: *const c_void,
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+      crate::redraw::capture_parent(crate::redraw::Target::SettingsPane, window);
+   }
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
    AFTER_EXPERIENCE.set(false);
    NEXT_CATEGORY.set(ptr::null_mut());
+   if PENDING.swap(false, Ordering::AcqRel) {
+      select_phoenix(host_state, cx);
+   }
    let open = OPEN.load(Ordering::Acquire);
    if let Some(call) = SELECTED_CALL.get() {
       call.show(open);
    }
    UNSELECT.store(open, Ordering::Release);
    // SAFETY: forwards all arguments verbatim to the original render.
-   let out = unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) };
+   let out = unsafe { orig(sret, host_state, host_data, window, cx) };
    UNSELECT.store(false, Ordering::Release);
    out
 }
@@ -769,8 +975,52 @@ unsafe extern "C" fn selected_detour(page: u8) -> u8 {
    unsafe { orig(page) }
 }
 
+/// Selects page 24 with the `HostState` and `Context` Discord renders the
+/// sidebar with, unless it is selected already.
+fn select_phoenix(state: *mut c_void, cx: *mut c_void) {
+   let Some(setter) = SETTER.get().copied() else {
+      return;
+   };
+   if state.is_null() || cx.is_null() {
+      return;
+   }
+   // SAFETY: `state` is the live `HostState` the sidebar renders, holding the
+   // page byte at the offset `host::section` reads.
+   let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
+   if page == phoenix_page() {
+      return;
+   }
+   SELECTING.set(true);
+   // SAFETY: the sidebar render runs inside `HostState`'s update, which hands
+   // it `&mut HostState` and that entity's `Context`, what the setter takes;
+   // the render reads the page only after this returns.
+   unsafe { setter(state, phoenix_page(), cx) };
+   SELECTING.set(false);
+}
+
+/// Every sidebar row's select: closes Sunbird, then selects as Discord would.
+unsafe extern "C" fn select_detour(
+   state: *mut c_void,
+   page: usize,
+   cx: *mut c_void,
+   spare: usize,
+) -> usize {
+   PENDING.store(false, Ordering::Release);
+   if OPEN.swap(false, Ordering::AcqRel) {
+      refresh();
+      phoenix_runtime::offer_pending_restart();
+   }
+   let Some(orig) = ORIG_SELECT.get().copied() else {
+      return 0;
+   };
+   // SAFETY: forwards the argument registers verbatim to the original select.
+   unsafe { orig(state, page, cx, spare) }
+}
+
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
-   OPEN.store(false, Ordering::Release);
+   if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
+      phoenix_runtime::offer_pending_restart();
+   }
    let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
       return 0;
    };
@@ -784,11 +1034,19 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
    };
    // SAFETY: forwards the host's live descriptor and return slot unchanged.
    let result = unsafe { orig(out, heading) };
-   if let Some(group) = ROWS.get().and_then(|rows| rows.group.as_ref()) {
+   if let Some(rows) = ROWS.get()
+      && let Some(group) = &rows.group
+   {
       if heading as usize == group.after {
          AFTER_EXPERIENCE.set(true);
       } else if AFTER_EXPERIENCE.replace(false) {
-         NEXT_CATEGORY.set(out);
+         match group.inline {
+            Some((push, list)) => {
+               let list = out.wrapping_offset(list).cast::<c_void>();
+               let _ = std::panic::catch_unwind(|| push_sunbird(push, list, rows));
+            },
+            None => NEXT_CATEGORY.set(out),
+         }
       }
    }
    result
@@ -817,7 +1075,7 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
          }) == rows.click_vtable
       };
       if insert {
-         let _ = std::panic::catch_unwind(|| push_sunbird(orig, list, rows));
+         let _ = std::panic::catch_unwind(|| push_sunbird(VecPusher::Function(orig), list, rows));
       }
    }
    // SAFETY: forwards both arguments verbatim to the original push.
@@ -826,7 +1084,7 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
 
 /// Uses the host's category and row constructors so Sunbird follows its sidebar
 /// styling.
-fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
+fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
    if let Some(group) = &rows.group {
       let mut entry = Scratch::<MAX_ENTRY>::zeroed();
       let heading = Heading {
@@ -841,22 +1099,33 @@ fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
       // label data.
       unsafe {
          (group.heading)(entry.as_mut_ptr(), &raw const heading);
-         push(list, entry.as_mut_ptr());
+         push.push(list, entry.as_mut_ptr());
       }
+      // Each click selects its tab by position in `ALL`, so a hidden tab is
+      // skipped only after the zip.
       for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
-         push_page(push, list, rows, tab, icon, click);
+         if tab.shown() {
+            push_page(push, list, rows, tab, icon, click);
+         }
       }
       // The decoded separator variant has only its tag.
       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
       separator.put(0, group.separator);
       // SAFETY: push moves the entry.
-      unsafe { push(list, separator.as_mut_ptr()) };
+      unsafe { push.push(list, separator.as_mut_ptr()) };
    } else {
       push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
    }
 }
 
-fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
+fn push_page(
+   push: VecPusher,
+   list: *mut c_void,
+   rows: &Rows,
+   tab: Tab,
+   icon: u16,
+   click: &RcFnVtbl,
+) {
    let id = tab.id();
    let mut entry = Scratch::<MAX_ENTRY>::zeroed();
    let closure = Scratch::<MAX_CLOSURE>::zeroed();
@@ -878,7 +1147,7 @@ fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, 
          closure.as_ptr(),
       );
       entry.put(rows.click_offset, ptr::from_ref(click));
-      push(list, entry.as_mut_ptr());
+      push.push(list, entry.as_mut_ptr());
    }
 }
 
@@ -889,7 +1158,12 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    _app: *mut c_void,
 ) {
    gpui::select_tab(Tab::ALL[PAGE]);
-   OPEN.store(true, Ordering::Release);
+   open();
+   // The Settings redraw target is the page body's view, and the header
+   // showing the tab's title is Discord's own. On macOS a forced redraw draws
+   // only views that changed, so the header's is told too.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate(&[crate::redraw::Target::SettingsPane]);
    crate::modal::force_redraw();
 }
 
@@ -900,7 +1174,33 @@ unsafe extern "C" fn entry_clicked(
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
+   open();
+}
+
+/// Shows Sunbird and has the sidebar's redraw select page 24 under it.
+fn open() {
+   if OPEN.load(Ordering::Acquire) {
+      back_to_top();
+   }
+   PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
+   refresh();
+}
+
+/// Has the next draw of the Sunbird page that shows start at its top.
+pub fn back_to_top() {
+   SWAPPED.store(true, Ordering::Release);
+}
+
+/// Whether the page now drawn takes the place of another Sunbird page, once.
+pub fn take_swapped() -> bool {
+   SWAPPED.swap(false, Ordering::AcqRel)
+}
+
+pub fn refresh() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
    crate::modal::force_redraw();
 }
 
@@ -912,12 +1212,66 @@ unsafe extern "C" fn section_detour(
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement {
+   // SAFETY: Discord's arguments for this render call.
+   if unsafe { render_section(sret, host_state, window, cx) } {
+      return sret;
+   }
+   let Some(OrigSection::Direct(orig)) = ORIG_SECTION.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original `host::section`.
+   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+}
+
+unsafe extern "C" fn packed_section_detour(
+   sret: *mut RawAnyElement,
+   span: u32,
+   args: *const PackedArgs,
+) -> *mut RawAnyElement {
+   if !args.is_null() {
+      // SAFETY: `args` points at the closure's live captures for this call.
+      let PackedArgs {
+         host_state,
+         window,
+         cx,
+         ..
+      } = unsafe { &*args };
+      // SAFETY: Discord's arguments for this render call.
+      if unsafe { render_section(sret, *host_state, *window, *cx) } {
+         return sret;
+      }
+   }
+   let Some(OrigSection::Packed(orig)) = ORIG_SECTION.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original closure.
+   unsafe { orig(sret, span, args) }
+}
+
+/// Draws Sunbird's page into `sret` when it is the one shown, telling whether
+/// it did.
+///
+/// # Safety
+///
+/// The arguments are a live `host::section` call's on the UI thread.
+unsafe fn render_section(
+   sret: *mut RawAnyElement,
+   host_state: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> bool {
    let app = if cx.is_null() {
       ptr::null_mut()
    } else {
       // SAFETY: `[cx]` is `*mut gpui::App` inside `Context<T>`.
       unsafe { *(cx.cast::<*mut c_void>()) }
    };
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the section's Window and Context belong to the active UI-thread render.
+   unsafe {
+      crate::redraw::observe_app(app);
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+   }
    if !app.is_null() {
       // SAFETY: `app` is a live `&mut gpui::App` on the UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };
@@ -929,20 +1283,13 @@ unsafe extern "C" fn section_detour(
       let page = unsafe { *host_state.cast::<u8>().add(offset) };
       let show = match MODE.get().copied() {
          Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
-         Some(Mode::TakeOver) => page == PHOENIX_PAGE,
+         Some(Mode::TakeOver) => page == phoenix_page(),
          None => false,
       };
       if show {
-         let rendered = std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
+         return std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
             .unwrap_or(false);
-         if rendered {
-            return sret;
-         }
       }
    }
-   let Some(orig) = ORIG_SECTION.get().copied() else {
-      return sret;
-   };
-   // SAFETY: forwards all arguments verbatim to the original `host::section`.
-   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+   false
 }

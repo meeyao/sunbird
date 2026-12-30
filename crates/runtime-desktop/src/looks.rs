@@ -20,6 +20,8 @@ pub enum Owner {
    Js(String),
    /// The id of the look a wasm plugin holds.
    Wasm(u64),
+   /// The Themes tab in Sunbird's settings, which no plugin stopping undoes.
+   Settings,
 }
 
 struct Theme {
@@ -43,7 +45,7 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    if !mana_theme::is_supported() {
       return Err("themes are not supported on this build".to_owned());
    }
-   mana_theme::apply_file(&themes_dir(), file)?;
+   mana_theme::apply_file(file)?;
    *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme {
       owner,
       file: Some(file.to_owned()),
