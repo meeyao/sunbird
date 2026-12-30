@@ -107,13 +107,18 @@ The bodies are padded with spaces to the original length, so all following
 offsets stay valid. It also rewrites the embedded `border-radius:50%` style
 strings to `border-radius:0%` (same length); build 2233 has one such string.
 
-Expected log lines on build 2233:
+Expected log lines on the 2.0.x stable build (2.0.101652):
 
 ```text
 palette: squared 10 corner shader(s)
-palette: squared 1 style string(s)
+palette: squared 0 style string(s)
+palette: 107 colors on midnight
 palette: 107 colors on darker
 ```
+
+Discord Phoenix 2.0.x is a folder install (`~/.local/opt/discord-phoenix`,
+binary at `bin/discord-phoenix`), not an AppImage. The modded launcher runs a
+patched copy under `~/.local/share/sunbird-matugen/app-<version>/`.
 
 What square mode does **not** reach: SVG path icons keep their own shape, and
 avatars/guild icons and the rail home button are not drawn by these shaders.
@@ -156,6 +161,10 @@ confirms it through the ELF program headers (the `divss` divisor must be
 `255.0`), so a new build needs no offset update. This squares member/DM/message avatars and guild
 icons, but not the rail home button background or the SVG status dots.
 
+On 2.0.x (2.0.101652) the rasterizer's byte pattern changed and the script
+reports `mask coverage site not found`: avatars and guild icons stay round
+until the new routine is located.
+
 ## Generating the palette
 
 The palette must come from the same source as the running Vesktop theme:
@@ -180,6 +189,9 @@ different wallpaper and produce a different palette).
 - Some status dots (asset-drawn) and the rail home button stay round.
 - The font and BlobMask patches are tied to the AppImage build; the palette
   patch is marker-based and survives builds as long as the asset shape does.
-- Upstream does not have a desktop theme API yet. A smaller upstreamable piece
-  would be the palette asset patch in `runtime-desktop`, not the asset-level
-  font/BlobMask workarounds.
+- Upstream 0.8.9 has native theming (`themes/*.theme.css` / `.theme.json`),
+  but its `--radius-scale` Scene hook only scales radii below 24px, so large
+  circles (avatars) stay round and the embedded Mana + shader patch is still
+  what gives the full system24 look. A smaller upstreamable piece would be the
+  palette asset patch in `runtime-desktop`, not the asset-level font/BlobMask
+  workarounds.
